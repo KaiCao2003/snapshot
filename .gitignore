@@ -1,0 +1,15 @@
+DerivedData/
+build/
+.build*/
+*.xcuserstate
+xcuserdata/
+.DS_Store
+.swiftpm/
+.snapshot-explorer-integration.json
+*.xcarchive
+*.xcresult
+*.dSYM/
+*.app/
+*.dmg
+.env
+.env.*
