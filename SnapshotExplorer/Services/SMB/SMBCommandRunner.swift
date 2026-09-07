@@ -248,10 +248,12 @@ public struct POSIXCommandRunner: SMBCommandRunning, Sendable {
             }
 
             if stdoutOpen {
-                try Self.drain(stdoutPipe[0], into: &stdout, isOpen: &stdoutOpen)
+                try Self.drain(stdoutPipe[0], into: &stdout, isOpen: &stdoutOpen,
+                               remainingBytes: maximumOutputBytes - stdout.count - stderr.count)
             }
             if stderrOpen {
-                try Self.drain(stderrPipe[0], into: &stderr, isOpen: &stderrOpen)
+                try Self.drain(stderrPipe[0], into: &stderr, isOpen: &stderrOpen,
+                               remainingBytes: maximumOutputBytes - stdout.count - stderr.count)
             }
 
             let now = Self.monotonicTime()
@@ -311,17 +313,24 @@ public struct POSIXCommandRunner: SMBCommandRunning, Sendable {
         if flags >= 0 { _ = fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) }
     }
 
-    private static func drain(
+    static func drain(
         _ descriptor: Int32,
         into data: inout Data,
-        isOpen: inout Bool
+        isOpen: inout Bool,
+        remainingBytes: Int
     ) throws {
         var buffer = [UInt8](repeating: 0, count: 16 * 1_024)
-        while true {
+        let originalCount = data.count
+        // A continuously writing child must not monopolize this loop and
+        // bypass the output bound, cancellation, or the command deadline.
+        for _ in 0..<16 {
             let count = buffer.withUnsafeMutableBytes {
                 Darwin.read(descriptor, $0.baseAddress, $0.count)
             }
             if count > 0 {
+                guard count <= remainingBytes - (data.count - originalCount) else {
+                    throw SMBCommandRunnerError.outputLimitExceeded
+                }
                 data.append(contentsOf: buffer.prefix(count))
             } else if count == 0 {
                 close(descriptor)

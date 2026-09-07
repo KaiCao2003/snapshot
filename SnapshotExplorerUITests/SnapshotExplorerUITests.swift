@@ -32,4 +32,35 @@ final class SnapshotExplorerUITests: XCTestCase {
         screenshot.lifetime = .keepAlways
         add(screenshot)
     }
+
+    func testBrowserSearchCountsAndFolderNavigation() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--ui-testing-browser"]
+        app.launch()
+        let search = app.textFields["browser.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["146 items"].waitForExistence(timeout: 5))
+        search.click()
+        search.typeText("Report 145")
+        XCTAssertTrue(app.staticTexts["1 of 146 items"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Report 145.txt"].exists)
+        app.buttons["Clear Search"].firstMatch.click()
+        XCTAssertTrue(app.staticTexts["146 items"].waitForExistence(timeout: 5))
+        search.click()
+        search.typeText("not-a-file")
+        XCTAssertTrue(app.staticTexts["No Matching Items"].waitForExistence(timeout: 5))
+        app.buttons["Clear Search"].firstMatch.click()
+        let folder = app.descendants(matching: .any)["browser.item.Documents"].firstMatch
+        XCTAssertTrue(folder.waitForExistence(timeout: 5))
+        folder.doubleClick()
+        XCTAssertTrue(app.staticTexts["Notes.txt"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["1 item"].exists)
+        app.typeKey("[", modifierFlags: .command)
+        XCTAssertTrue(app.staticTexts["146 items"].waitForExistence(timeout: 5))
+
+        let screenshot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
+        screenshot.name = "Snapshot Explorer Synthetic Browser"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
 }

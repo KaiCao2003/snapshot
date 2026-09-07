@@ -4,6 +4,47 @@ import Testing
 
 @Suite(.serialized)
 struct BrowserFileServiceTests {
+    @Test func traversalAndNULAreRejectedBeforeLookingUpTheRoot() async throws {
+        let service = BrowserFileService()
+        let absent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        for path in ["../outside", "nested/../../outside", "folder\0ignored"] {
+            do {
+                _ = try await service.contents(
+                    of: BrowserLocation(relativePath: path), beneath: absent, includesHiddenFiles: true
+                )
+                Issue.record("Unsafe browser path was accepted")
+            } catch BrowserFileService.BrowserError.pathEscapesShare {
+                // This must win over the missing-root error.
+            } catch {
+                Issue.record("Path validation happened too late: \(error)")
+            }
+        }
+    }
+
+    @Test func listingUsesLogicalFileSize() async throws {
+        try await withTemporaryDirectory { root in
+            try Data([1, 2, 3]).write(to: root.appendingPathComponent("small.dat"))
+            let items = try await BrowserFileService().contents(
+                of: .root, beneath: root, includesHiddenFiles: true
+            )
+            #expect(items.first?.byteSize == 3)
+        }
+    }
+
+    @Test func removedFolderIsAnErrorRatherThanAnEmptyPage() async throws {
+        try await withTemporaryDirectory { root in
+            let folder = root.appendingPathComponent("removed")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let cursor = try await BrowserFileService().pageCursor(
+                of: .root, beneath: folder, includesHiddenFiles: true
+            )
+            try FileManager.default.removeItem(at: folder)
+            await #expect(throws: BrowserFileService.BrowserError.self) {
+                _ = try await cursor.next()
+            }
+        }
+    }
+
     @Test func timeTravelFallsBackBeforeAnIntermediateSymbolicLink() async throws {
         try await withTemporaryDirectory { testRoot in
             let share = testRoot.appendingPathComponent("share", isDirectory: true)

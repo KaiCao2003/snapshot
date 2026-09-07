@@ -15,6 +15,8 @@ public actor SnapshotCatalog {
                 arguments: ["snapshot", "-m", mount.mountPoint.path, "-f", "JSON"],
                 timeout: 45
             )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             throw SnapshotCatalogError.enumerationUnavailable(error.localizedDescription)
         }

@@ -107,14 +107,12 @@ actor BrowserFileService {
 
     private let resourceKeys: Set<URLResourceKey> = [
         .contentModificationDateKey,
-        .contentTypeKey,
         .fileSizeKey,
         .isDirectoryKey,
         .isHiddenKey,
         .isPackageKey,
         .isSymbolicLinkKey,
         .localizedTypeDescriptionKey,
-        .totalFileAllocatedSizeKey,
     ]
 
     func contents(
@@ -138,7 +136,10 @@ actor BrowserFileService {
             throw BrowserError.inaccessible(folderURL)
         }
 
-        return urls.map { BrowserItem.fileSystemItem(at: $0, in: location, resourceKeys: resourceKeys) }
+        return try urls.map {
+            try Task.checkCancellation()
+            return BrowserItem.fileSystemItem(at: $0, in: location, resourceKeys: resourceKeys)
+        }
     }
 
     /// Creates a demand-driven cursor. Each `next()` reads at most `pageSize`
@@ -182,7 +183,7 @@ actor BrowserFileService {
     }
 
     private func containedURL(for location: BrowserLocation, beneath rootURL: URL) throws -> URL {
-        guard location.components.allSatisfy({ $0 != "." && $0 != ".." && !$0.contains("/") }) else {
+        guard location.components.allSatisfy({ $0 != "." && $0 != ".." && !$0.contains("\0") }) else {
             throw BrowserError.pathEscapesShare
         }
 
@@ -206,6 +207,8 @@ actor BrowserFileService {
         beneath rootURL: URL
     ) throws -> URL? {
         let root = rootURL.standardizedFileURL
+        // Reject traversal and null bytes before making any filesystem call.
+        let candidate = try containedURL(for: location, beneath: root)
         guard let rootStatus = try Self.lstatURL(root),
               rootStatus.st_mode & S_IFMT == S_IFDIR else {
             throw BrowserError.inaccessible(root)
@@ -220,7 +223,6 @@ actor BrowserFileService {
             }
         }
 
-        let candidate = try containedURL(for: location, beneath: root)
         guard candidate == current.standardizedFileURL else {
             throw BrowserError.pathEscapesShare
         }
@@ -250,6 +252,7 @@ actor BrowserDirectoryPageCursor {
     private let pageSize: Int
     private var enumerator: FileManager.DirectoryEnumerator?
     private var reachedEnd = false
+    private let failure = BrowserEnumerationFailure()
 
     init(
         folderURL: URL,
@@ -275,7 +278,11 @@ actor BrowserDirectoryPageCursor {
             guard let created = FileManager.default.enumerator(
                 at: folderURL,
                 includingPropertiesForKeys: Array(resourceKeys),
-                options: options
+                options: options,
+                errorHandler: { [failure] _, _ in
+                    failure.record()
+                    return false
+                }
             ) else {
                 throw BrowserFileService.BrowserError.inaccessible(folderURL)
             }
@@ -289,6 +296,9 @@ actor BrowserDirectoryPageCursor {
             guard let object = enumerator?.nextObject() else {
                 reachedEnd = true
                 enumerator = nil
+                if failure.didFail {
+                    throw BrowserFileService.BrowserError.inaccessible(folderURL)
+                }
                 break
             }
             guard let url = object as? URL else { continue }
@@ -296,6 +306,16 @@ actor BrowserDirectoryPageCursor {
         }
         return page.isEmpty ? nil : page
     }
+}
+
+/// Foundation calls the enumeration handler synchronously. The lock also makes
+/// the callback safe to pass across the directory actor's isolation boundary.
+private final class BrowserEnumerationFailure: @unchecked Sendable {
+    private let lock = NSLock()
+    private var failed = false
+
+    var didFail: Bool { lock.withLock { failed } }
+    func record() { lock.withLock { failed = true } }
 }
 
 private extension BrowserItem {
@@ -334,7 +354,7 @@ private extension BrowserItem {
             kind: kind,
             contentTypeDescription: values?.localizedTypeDescription ?? "",
             modifiedAt: values?.contentModificationDate ?? .distantPast,
-            byteSize: Int64(values?.totalFileAllocatedSize ?? values?.fileSize ?? 0),
+            byteSize: Int64(values?.fileSize ?? (statusResult == 0 ? Int(status.st_size) : 0)),
             isHidden: values?.isHidden == true || url.lastPathComponent.hasPrefix(".")
         )
     }

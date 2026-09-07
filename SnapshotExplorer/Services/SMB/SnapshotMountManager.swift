@@ -572,12 +572,16 @@ public actor SnapshotMountManager {
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
-            try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mountRoot.path)
         } catch {
             throw SnapshotMountManagerError.storageUnavailable(error.localizedDescription)
         }
         guard SMBSystemInspection.isOwnedDirectory(mountRoot, requireEmpty: false) else {
             throw SnapshotMountManagerError.unsafeMountRoot
+        }
+        do {
+            try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mountRoot.path)
+        } catch {
+            throw SnapshotMountManagerError.storageUnavailable(error.localizedDescription)
         }
 
         let url = registryURL

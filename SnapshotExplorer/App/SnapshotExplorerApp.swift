@@ -7,7 +7,13 @@ struct SnapshotExplorerApp: App {
     @StateObject private var model: AppModel
 
     init() {
-        let runner = POSIXCommandRunner()
+        let runner: any SMBCommandRunning
+        #if DEBUG
+        runner = ProcessInfo.processInfo.arguments.contains("--ui-testing")
+            ? UITestSMBCommandRunner() : POSIXCommandRunner()
+        #else
+        runner = POSIXCommandRunner()
+        #endif
         let model = AppModel(
             resolver: LiveSMBMountResolver(commandRunner: runner),
             catalog: SnapshotCatalog(commandRunner: runner),

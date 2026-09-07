@@ -22,7 +22,19 @@ public struct SMBMountSource: Hashable, Codable, Sendable, Identifiable, CustomS
     public let fingerprint: String
 
     public var id: String { fingerprint }
-    public var description: String { rawValue }
+    public var description: String { "SMB source (\(fingerprint.prefix(12)))" }
+
+    private enum CodingKeys: String, CodingKey { case rawValue }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(validating: container.decode(String.self, forKey: .rawValue))
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(rawValue, forKey: .rawValue)
+    }
 
     public init(validating rawValue: String) throws {
         guard !rawValue.isEmpty, rawValue.utf8.count <= 4_096 else {

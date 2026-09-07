@@ -2,6 +2,20 @@ import XCTest
 @testable import SnapshotExplorer
 
 final class SMBModelsTests: XCTestCase {
+    func testDecodingCannotBypassCredentialValidation() throws {
+        let source = try SMBMountSource(validating: "//user@server.example/share/folder")
+        let encoded = try JSONEncoder().encode(source)
+        XCTAssertEqual(try JSONDecoder().decode(SMBMountSource.self, from: encoded), source)
+        let unsafe = try JSONSerialization.data(withJSONObject: [
+            "rawValue": "//user:password@server.example/share",
+            "fingerprint": source.fingerprint,
+        ])
+        XCTAssertThrowsError(try JSONDecoder().decode(SMBMountSource.self, from: unsafe))
+        XCTAssertFalse(String(describing: source).contains("user@"))
+        XCTAssertFalse(String(describing: source).contains("server.example"))
+        XCTAssertFalse(String(describing: source).contains("folder"))
+    }
+
     func testMountSourcePreservesOneFSSubpathAndHasStableFingerprint() throws {
         let raw = "//user@files.example.edu/research/Department/Team/Project"
         let source = try SMBMountSource(validating: raw)

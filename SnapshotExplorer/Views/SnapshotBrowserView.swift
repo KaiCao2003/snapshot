@@ -1,5 +1,4 @@
 import AppKit
-import ImageIO
 import SwiftUI
 
 struct SnapshotBrowserView: View {
@@ -8,12 +7,7 @@ struct SnapshotBrowserView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
-    @State private var sortOrder = [KeyPathComparator(\BrowserItem.name)]
     @State private var deckTravel: CGFloat = 0
-
-    private var sortedItems: [BrowserItem] {
-        model.filteredItems.sorted(using: sortOrder)
-    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -22,12 +16,12 @@ struct SnapshotBrowserView: View {
             ZStack {
                 TimeMachineBackdrop()
 
-                snapshotTunnel(layout: layout, travel: deckTravel)
+                snapshotTunnel(layout: layout, travel: reduceMotion ? 0 : deckTravel)
 
                 finderWindow
                     .frame(width: layout.windowWidth, height: layout.windowHeight)
-                    .scaleEffect(1 + deckTravel * 0.028)
-                    .offset(y: deckTravel * 24)
+                    .scaleEffect(reduceMotion ? 1 : 1 + deckTravel * 0.028)
+                    .offset(y: reduceMotion ? 0 : deckTravel * 24)
                     .opacity(model.isChangingVersion ? 0.82 : 1)
                     .position(x: layout.windowCenterX, y: layout.windowCenterY)
                     .animation(stageAnimation, value: deckTravel)
@@ -211,10 +205,20 @@ struct SnapshotBrowserView: View {
                     Button("Try Again") { model.refreshFolder() }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .ready where sortedItems.isEmpty && !model.searchText.isEmpty:
-                ContentUnavailableView.search(text: model.searchText)
+            case .ready where model.visibleItems.isEmpty && (model.isLoadingDirectory || model.isUpdatingVisibleItems):
+                ProgressView(model.searchText.isEmpty ? "Reading folder…" : "Finding matching items…")
+                    .controlSize(.small)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .ready where sortedItems.isEmpty:
+            case .ready where model.visibleItems.isEmpty && !model.searchText.isEmpty:
+                ContentUnavailableView {
+                    Label("No Matching Items", systemImage: "magnifyingglass")
+                } description: {
+                    Text("No names or file kinds match “\(model.searchText)” in this folder.")
+                } actions: {
+                    Button("Clear Search") { model.searchText = "" }
+                }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .ready where model.visibleItems.isEmpty:
                 ContentUnavailableView {
                     Label("This Folder Is Empty", systemImage: "folder")
                 } description: {
@@ -224,12 +228,35 @@ struct SnapshotBrowserView: View {
             case .ready:
                 fileTable
             }
+
+            if model.contentState == .ready {
+                Divider()
+                HStack(spacing: 8) {
+                    if model.isLoadingDirectory || model.isUpdatingVisibleItems {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .accessibilityLabel("Updating file list")
+                    }
+                    Text(model.directoryCountDescription)
+                    if model.isLoadingDirectory { Text("· Loading…") }
+                    Spacer(minLength: 0)
+                    if !model.selectedItemIDs.isEmpty {
+                        Text("\(model.selectedItemIDs.count.formatted()) selected")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .accessibilityIdentifier("browser.status")
+            }
         }
         .background(Color(nsColor: .textBackgroundColor))
     }
 
     private var fileTable: some View {
-        Table(sortedItems, selection: $model.selectedItemIDs, sortOrder: $sortOrder) {
+        Table(model.visibleItems, selection: $model.selectedItemIDs, sortOrder: $model.sortOrder) {
             TableColumn("Name", value: \.name) { item in
                 HStack(spacing: 8) {
                     Image(systemName: item.iconSymbolName)
@@ -251,6 +278,7 @@ struct SnapshotBrowserView: View {
                 .contextMenu { itemContextMenu(item) }
                 .accessibilityElement(children: .combine)
                 .accessibilityHint(item.isDirectory ? "Double-click to open" : "Use Show in Finder to access this file")
+                .accessibilityIdentifier("browser.item.\(item.relativePath)")
             }
             .width(min: 180, ideal: 310)
 
@@ -289,11 +317,11 @@ struct SnapshotBrowserView: View {
         Button("Show in Finder") { model.showInFinder(contextItems) }
         Divider()
         Button("Copy To…") { model.beginCopyTo(contextItems) }
-            .disabled(!model.isHistorical)
+            .disabled(!model.canStartRecovery)
         Button("Restore to Original Location…") {
             model.beginRestoreToOriginalLocation(contextItems)
         }
-        .disabled(!model.isHistorical)
+        .disabled(!model.canStartRecovery)
     }
 
     private func modificationText(_ date: Date) -> String {
@@ -396,8 +424,19 @@ private struct FinderToolbar: View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Search", text: $model.searchText)
+                TextField("Search this folder", text: $model.searchText)
                     .textFieldStyle(.plain)
+                    .accessibilityLabel("Search this folder")
+                    .accessibilityIdentifier("browser.search")
+                if !model.searchText.isEmpty {
+                    Button("Clear Search", systemImage: "xmark.circle.fill") {
+                        model.searchText = ""
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Clear search")
+                }
             }
             .padding(.horizontal, 9)
             .frame(width: 158, height: 28)
@@ -739,23 +778,19 @@ private struct StageActionBar: View {
 
 private struct TimeMachineBackdrop: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @State private var desktopImage: NSImage?
 
     var body: some View {
         GeometryReader { geometry in
             ZStack {
                 Color(white: 0.045)
 
-                if !reduceTransparency, let desktopImage {
-                    Image(nsImage: desktopImage)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height)
-                        .scaleEffect(1.06)
-                        .blur(radius: 18)
-                        .saturation(0.72)
-
-                    Color.black.opacity(0.52)
+                if !reduceTransparency {
+                    RadialGradient(
+                        colors: [Color(red: 0.16, green: 0.23, blue: 0.28), Color(white: 0.045)],
+                        center: UnitPoint(x: 0.48, y: 0.32),
+                        startRadius: 0,
+                        endRadius: max(geometry.size.width, geometry.size.height) * 0.85
+                    )
                 }
 
                 LinearGradient(
@@ -778,27 +813,7 @@ private struct TimeMachineBackdrop: View {
             .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
         }
-        .task { loadDesktopImage() }
         .accessibilityHidden(true)
         .allowsHitTesting(false)
-    }
-
-    @MainActor
-    private func loadDesktopImage() {
-        guard !reduceTransparency,
-              let screen = NSScreen.main,
-              let url = NSWorkspace.shared.desktopImageURL(for: screen) else { return }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let thumbnail = CGImageSourceCreateThumbnailAtIndex(
-                source,
-                0,
-                [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 640,
-                    kCGImageSourceShouldCacheImmediately: true,
-                ] as CFDictionary
-              ) else { return }
-        desktopImage = NSImage(cgImage: thumbnail, size: .zero)
     }
 }

@@ -116,7 +116,18 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var shares: [ConnectedShare] = []
     @Published private(set) var snapshots: [SnapshotDescriptor] = []
-    @Published private(set) var items: [BrowserItem] = []
+    @Published private(set) var items: [BrowserItem] = [] {
+        didSet {
+            itemsRevision += 1
+            updateVisibleItems()
+        }
+    }
+    @Published private(set) var visibleItems: [BrowserItem] = []
+    @Published private(set) var isLoadingDirectory = false
+    @Published private(set) var isUpdatingVisibleItems = false
+    @Published var sortOrder = [KeyPathComparator(\BrowserItem.name, comparator: .localizedStandard)] {
+        didSet { updateVisibleItems() }
+    }
     @Published private(set) var contentState: ContentState = .noShare
     @Published private(set) var catalogState: CatalogState = .idle
     @Published private(set) var displayedSnapshot: SnapshotDescriptor?
@@ -129,7 +140,12 @@ final class AppModel: ObservableObject {
     @Published var selectedShareID: String?
     @Published var selectedSnapshotID: String?
     @Published var selectedItemIDs: Set<BrowserItem.ID> = []
-    @Published var searchText = ""
+    @Published var searchText = "" {
+        didSet {
+            selectedItemIDs.removeAll()
+            updateVisibleItems()
+        }
+    }
     @Published var showsHiddenFiles = false
     @Published var presentedIssue: UserFacingIssue?
     @Published var recoveryReview: RecoveryReview?
@@ -141,6 +157,7 @@ final class AppModel: ObservableObject {
     private let recoveryEngine: RecoveryEngine
     private let browserService = BrowserFileService()
     private let discoveryService = MountedVolumeDiscoveryService()
+    private let listingProcessor = BrowserListingProcessor()
 
     private var activeMount: LiveSMBMount?
     private var activeRootURL: URL?
@@ -153,11 +170,16 @@ final class AppModel: ObservableObject {
     private var backStack: [BrowserLocation] = []
     private var forwardStack: [BrowserLocation] = []
     private var versionTask: Task<Void, Never>?
+    private var catalogTask: Task<Void, Never>?
     private var browseTask: Task<Void, Never>?
+    private var listingTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
     private var exitCleanupTask: Task<Void, Never>?
     private var versionGeneration = 0
     private var browseGeneration = 0
+    private var catalogGeneration = 0
+    private var listingGeneration = 0
+    private var itemsRevision = 0
     private var hasStarted = false
 
     init(
@@ -180,18 +202,20 @@ final class AppModel: ObservableObject {
         items.filter { selectedItemIDs.contains($0.id) }
     }
 
-    var filteredItems: [BrowserItem] {
-        guard !searchText.isEmpty else { return items }
-        return items.filter {
-            $0.name.localizedStandardContains(searchText)
-                || $0.kindDescription.localizedStandardContains(searchText)
-        }
-    }
-
     var canGoBack: Bool { !backStack.isEmpty }
     var canGoForward: Bool { !forwardStack.isEmpty }
-    var canRecover: Bool { displayedSnapshot != nil && !selectedItemIDs.isEmpty && !recoveryActivity.isBusy }
+    var canStartRecovery: Bool {
+        displayedSnapshot != nil && !recoveryActivity.isBusy && recoveryReview == nil
+            && !isChangingVersion && !isUpdatingVisibleItems && contentState == .ready
+    }
+    var canRecover: Bool { canStartRecovery && !selectedItemIDs.isEmpty }
     var isHistorical: Bool { displayedSnapshot != nil }
+
+    var directoryCountDescription: String {
+        let count = items.count
+        let total = "\(count.formatted()) item\(count == 1 ? "" : "s")"
+        return searchText.isEmpty ? total : "\(visibleItems.count.formatted()) of \(total)"
+    }
 
     var versionTitle: String {
         guard let displayedSnapshot else { return "Present" }
@@ -207,6 +231,21 @@ final class AppModel: ObservableObject {
     func start() async {
         guard !hasStarted else { return }
         hasStarted = true
+        // UI tests must not reconcile or discover the user's real SMB mounts.
+        if ProcessInfo.processInfo.arguments.contains("--ui-testing") {
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--ui-testing-browser") {
+                do {
+                    let mount = try UITestBrowserFixture.makeShare()
+                    addOrReplace(mount)
+                    selectShare(mount.id)
+                } catch {
+                    presentedIssue = .browsing(error)
+                }
+            }
+            #endif
+            return
+        }
         let cleanupIssues = await mountManager.prepareForLaunch()
         if let first = cleanupIssues.first {
             let additional = cleanupIssues.count - 1
@@ -215,10 +254,6 @@ final class AppModel: ObservableObject {
                 message: first.message + (additional > 0 ? "\n\nAnd \(additional) more cleanup issue\(additional == 1 ? "" : "s")." : ""),
                 recoverySuggestion: "The app did not force-eject anything. Close files using the historical volume, then relaunch Snapshot Explorer."
             )
-        }
-
-        if ProcessInfo.processInfo.arguments.contains("--ui-testing") {
-            return
         }
 
         let candidates = await discoveryService.candidateNetworkVolumes()
@@ -231,14 +266,14 @@ final class AppModel: ObservableObject {
             }
         }
 
-        if selectedShareID == nil, let first = shares.first {
-            selectShare(first.id)
-        }
+        // Discover local mounts, but let the user choose which server to query.
     }
 
     func shutdown() async {
         versionTask?.cancel()
+        catalogTask?.cancel()
         browseTask?.cancel()
+        listingTask?.cancel()
         recoveryTask?.cancel()
 
         // A fast Command-Q immediately after Cancel used to race the lease
@@ -252,13 +287,18 @@ final class AppModel: ObservableObject {
         // the network mount timeout expires.
         _ = await mountManager.shutdown()
         await versionTask?.value
+        await catalogTask?.value
         await browseTask?.value
         await recoveryTask?.value
         versionTask = nil
+        catalogTask = nil
         browseTask = nil
         recoveryTask = nil
         await releaseLeases()
         _ = await mountManager.ejectUnused()
+        #if DEBUG
+        UITestBrowserFixture.cleanUp()
+        #endif
     }
 
     func chooseMountedShare() {
@@ -292,6 +332,7 @@ final class AppModel: ObservableObject {
         shares.remove(at: index)
         guard selectedShareID == id else { return }
 
+        invalidateBrowsing()
         Task { await releaseActiveLease() }
         selectedShareID = nil
         activeMount = nil
@@ -306,6 +347,11 @@ final class AppModel: ObservableObject {
         displayedSnapshot = nil
         versionNotice = nil
         unavailableSnapshotIDs = []
+        selectedItemIDs = []
+        backStack = []
+        forwardStack = []
+        missingLocationMessage = nil
+        searchText = ""
 
         if let next = shares.first {
             selectShare(next.id)
@@ -316,8 +362,7 @@ final class AppModel: ObservableObject {
         guard let id, id != selectedShareID || activeMount == nil,
               let share = shares.first(where: { $0.id == id }) else { return }
 
-        versionTask?.cancel()
-        browseTask?.cancel()
+        invalidateBrowsing()
         selectedShareID = id
         activeMount = share.mount
         activeRootURL = share.mount.mountPoint
@@ -330,6 +375,7 @@ final class AppModel: ObservableObject {
         backStack = []
         forwardStack = []
         selectedItemIDs = []
+        searchText = ""
         missingLocationMessage = nil
         versionNotice = nil
         unavailableSnapshotIDs = []
@@ -339,6 +385,7 @@ final class AppModel: ObservableObject {
 
         Task {
             await releaseActiveLease()
+            guard selectedShareID == id else { return }
             await loadCurrentFolder()
         }
         loadSnapshots()
@@ -351,12 +398,7 @@ final class AppModel: ObservableObject {
     func leaveTimeMachine() {
         guard currentShare != nil, !recoveryActivity.isBusy else { return }
 
-        versionTask?.cancel()
-        browseTask?.cancel()
-        versionTask = nil
-        browseTask = nil
-        versionGeneration += 1
-        browseGeneration += 1
+        invalidateBrowsing()
 
         selectedShareID = nil
         selectedSnapshotID = nil
@@ -410,6 +452,7 @@ final class AppModel: ObservableObject {
         versionTask?.cancel()
         browseTask?.cancel()
         browseGeneration += 1
+        isLoadingDirectory = false
         versionGeneration += 1
         let generation = versionGeneration
         versionTask = Task {
@@ -497,7 +540,7 @@ final class AppModel: ObservableObject {
 
     func beginCopyTo(_ requestedItems: [BrowserItem]? = nil) {
         let requestedItems = requestedItems ?? selectedItems
-        guard displayedSnapshot != nil, !requestedItems.isEmpty else { return }
+        guard canStartRecovery, !requestedItems.isEmpty else { return }
 
         let panel = NSOpenPanel()
         panel.title = "Choose a Recovery Destination"
@@ -514,7 +557,7 @@ final class AppModel: ObservableObject {
 
     func beginRestoreToOriginalLocation(_ requestedItems: [BrowserItem]? = nil) {
         let requestedItems = requestedItems ?? selectedItems
-        guard let mount = activeMount, displayedSnapshot != nil, !requestedItems.isEmpty else { return }
+        guard let mount = activeMount, canStartRecovery, !requestedItems.isEmpty else { return }
         prepareRecovery(items: requestedItems, destination: .restoreOriginal(liveMountRoot: mount.mountPoint))
     }
 
@@ -579,7 +622,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func addOrReplace(_ mount: LiveSMBMount) {
+    func addOrReplace(_ mount: LiveSMBMount) {
         let share = ConnectedShare(mount: mount)
         let replacesCurrentSelection = shares.contains { existing in
             existing.id == selectedShareID
@@ -599,17 +642,24 @@ final class AppModel: ObservableObject {
 
     private func loadSnapshots() {
         guard let mount = activeMount else { return }
+        catalogTask?.cancel()
+        catalogGeneration += 1
+        let generation = catalogGeneration
         catalogState = .loading
         unavailableSnapshotIDs = []
         versionNotice = nil
-        Task {
+        catalogTask = Task {
             do {
                 let loaded = try await catalog.snapshots(for: mount)
-                guard activeMount?.id == mount.id else { return }
-                snapshots = loaded.sorted(by: >)
+                try Task.checkCancellation()
+                guard generation == catalogGeneration, activeMount?.id == mount.id else { return }
+                snapshots = loaded
                 catalogState = .ready
+            } catch is CancellationError {
+                // The next refresh or share selection owns the catalog.
             } catch {
-                guard activeMount?.id == mount.id else { return }
+                guard !Task.isCancelled, generation == catalogGeneration,
+                      activeMount?.id == mount.id else { return }
                 catalogState = .failed(.snapshots(error))
             }
         }
@@ -617,14 +667,26 @@ final class AppModel: ObservableObject {
 
     private func loadCurrentFolder() async {
         guard let root = activeRootURL else { return }
+        if isChangingVersion {
+            versionTask?.cancel()
+            versionGeneration += 1
+            selectedSnapshotID = displayedSnapshot?.id
+            isChangingVersion = false
+        }
         browseTask?.cancel()
         browseGeneration += 1
         let generation = browseGeneration
         let requestedLocation = location
         let includesHidden = showsHiddenFiles
+        items = []
+        selectedItemIDs = []
+        isLoadingDirectory = true
         contentState = .loading
 
         browseTask = Task {
+            defer {
+                if generation == browseGeneration { isLoadingDirectory = false }
+            }
             do {
                 let cursor = try await browserService.pageCursor(
                     of: requestedLocation,
@@ -632,12 +694,15 @@ final class AppModel: ObservableObject {
                     includesHiddenFiles: includesHidden
                 )
                 var loaded: [BrowserItem] = []
+                var publication = BrowserPublicationThrottle()
                 while let page = try await cursor.next() {
                     try Task.checkCancellation()
                     guard generation == browseGeneration, requestedLocation == location else { return }
                     loaded.append(contentsOf: page)
-                    items = loaded
-                    contentState = .ready
+                    if publication.shouldPublish() {
+                        items = loaded
+                        contentState = .ready
+                    }
                     await Task.yield()
                 }
                 try Task.checkCancellation()
@@ -650,6 +715,7 @@ final class AppModel: ObservableObject {
             } catch {
                 guard generation == browseGeneration else { return }
                 items = []
+                selectedItemIDs = []
                 contentState = .failed(.browsing(error))
             }
         }
@@ -700,17 +766,40 @@ final class AppModel: ObservableObject {
             selectedItemIDs.removeAll()
             contentState = .ready
             isChangingVersion = false
-            if let oldLease { await oldLease.release() }
-
-            while let page = try await cursor.next() {
-                try Task.checkCancellation()
-                guard generation == versionGeneration,
-                      activeRootURL == root,
-                      displayedSnapshot?.id == snapshot?.id else { return }
-                loaded.append(contentsOf: page)
-                items = loaded
-                await Task.yield()
+            // Remaining pages belong to a folder load, not the version task.
+            // Navigation/reload must be able to cancel them independently.
+            browseGeneration += 1
+            let folderGeneration = browseGeneration
+            let displayedLocation = nearest.location
+            isLoadingDirectory = true
+            browseTask = Task {
+                defer {
+                    if folderGeneration == browseGeneration { isLoadingDirectory = false }
+                }
+                do {
+                    var publication = BrowserPublicationThrottle()
+                    while let page = try await cursor.next() {
+                        try Task.checkCancellation()
+                        guard folderGeneration == browseGeneration,
+                              location == displayedLocation, activeRootURL == root else { return }
+                        loaded.append(contentsOf: page)
+                        if publication.shouldPublish() { items = loaded }
+                        await Task.yield()
+                    }
+                    try Task.checkCancellation()
+                    guard folderGeneration == browseGeneration,
+                          location == displayedLocation, activeRootURL == root else { return }
+                    items = loaded
+                } catch is CancellationError {
+                    // A newer folder load owns the displayed rows.
+                } catch {
+                    guard folderGeneration == browseGeneration else { return }
+                    items = []
+                    selectedItemIDs = []
+                    contentState = .failed(.browsing(error))
+                }
             }
+            if let oldLease { await oldLease.release() }
         } catch is CancellationError {
             if let replacementLease { await replacementLease.release() }
         } catch {
@@ -745,7 +834,7 @@ final class AppModel: ObservableObject {
     }
 
     private func prepareRecovery(items: [BrowserItem], destination: RecoveryDestinationMode) {
-        guard let snapshot = displayedSnapshot, let mount = activeMount else { return }
+        guard canStartRecovery, let snapshot = displayedSnapshot, let mount = activeMount else { return }
         recoveryActivity = .preparing
         recoveryTask = Task {
             do {
@@ -794,6 +883,45 @@ final class AppModel: ObservableObject {
             totalBytes: progress.totalBytes,
             itemName: progress.itemName
         )
+    }
+
+    private func invalidateBrowsing() {
+        versionTask?.cancel()
+        catalogTask?.cancel()
+        browseTask?.cancel()
+        versionGeneration += 1
+        catalogGeneration += 1
+        browseGeneration += 1
+        isLoadingDirectory = false
+        isChangingVersion = false
+    }
+
+    private func updateVisibleItems() {
+        listingTask?.cancel()
+        listingGeneration += 1
+        let generation = listingGeneration
+        let revision = itemsRevision
+        let requestedItems = items
+        let requestedSort = sortOrder
+        let query = searchText
+        if items.isEmpty { visibleItems = [] }
+        isUpdatingVisibleItems = !items.isEmpty
+        listingTask = Task {
+            do {
+                let result = try await listingProcessor.results(
+                    for: requestedItems, revision: revision,
+                    sortOrder: requestedSort, searchText: query
+                )
+                try Task.checkCancellation()
+                guard generation == listingGeneration else { return }
+                visibleItems = result
+                selectedItemIDs.formIntersection(Set(result.map(\.id)))
+                isUpdatingVisibleItems = false
+            } catch {
+                // Superseded filtering must never replace the latest results.
+                if generation == listingGeneration { isUpdatingVisibleItems = false }
+            }
+        }
     }
 
     private func releaseActiveLease() async {

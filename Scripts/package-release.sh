@@ -9,7 +9,7 @@ export_dir="${project_root}/build/export"
 dmg_path="${project_root}/build/SnapshotExplorer.dmg"
 notary_profile=${NOTARY_PROFILE:-}
 developer_id_application=${DEVELOPER_ID_APPLICATION:-}
-dmg_identifier="com.senzailab.SnapshotExplorer.disk-image"
+dmg_identifier="io.github.KaiCao2003.SnapshotExplorer.disk-image"
 release_stage=""
 
 cleanup() {

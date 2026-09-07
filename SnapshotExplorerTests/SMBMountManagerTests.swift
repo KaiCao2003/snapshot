@@ -3,6 +3,20 @@ import XCTest
 @testable import SnapshotExplorer
 
 final class SMBMountManagerTests: XCTestCase {
+    func testUnsafeStorageSymlinkDoesNotChangeTargetPermissions() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("SnapshotStorageTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("target")
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let issues = await SnapshotMountManager(mountRoot: link).prepareForLaunch()
+        XCTAssertFalse(issues.isEmpty)
+        let attributes = try FileManager.default.attributesOfItem(atPath: target.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o755)
+    }
+
     func testCacheLimitIsHardCappedAtThreeAndStorageIsPrivate() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("SnapshotExplorerTests-\(UUID().uuidString)", isDirectory: true)

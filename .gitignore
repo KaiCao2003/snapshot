@@ -13,3 +13,10 @@ xcuserdata/
 *.dmg
 .env
 .env.*
+*.p12
+*.p8
+*.mobileprovision
+*.provisionprofile
+*.log
+mount-registry*.json
+SMBIntegration.local*.json

@@ -53,7 +53,11 @@ struct SnapshotExplorerRootView: View {
         .onChange(of: model.currentShare?.id, initial: true) { _, shareID in
             if shareID != nil {
                 leaveAfterFullScreenExit = false
+                #if DEBUG
+                wantsNativeFullScreen = !ProcessInfo.processInfo.arguments.contains("--ui-testing")
+                #else
                 wantsNativeFullScreen = true
+                #endif
             } else {
                 wantsNativeFullScreen = false
             }
