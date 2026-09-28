@@ -6,6 +6,8 @@ The app does not require OneFS administrator access, collect SMB passwords, crea
 
 OneFS can return shadow-copy times for the entire SMB share even when Finder is connected to a deeper folder. Snapshot Explorer privately probes the validated share root, rejects versions that do not contain the selected folder, then remounts the usable version at the exact original subpath for browsing. An unrelated share-wide version is marked unavailable in the timeline instead of being reported as an authentication failure.
 
+Use **Versions** to choose an exact date and time, or the timeline arrows to move between versions. All three controls use the same switching flow and continue past versions that do not contain the selected share folder. **Cancel Opening** stops a pending switch while keeping the current directory available. Snapshot discovery failures appear above the file list with a retry action.
+
 ## Requirements
 
 - macOS 14 or later

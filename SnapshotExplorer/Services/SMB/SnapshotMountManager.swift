@@ -2,6 +2,8 @@ import Darwin
 import Foundation
 
 public actor SnapshotMountManager {
+    typealias FileSystemInspector = @Sendable (URL) throws -> SMBMountStat
+
     private struct CacheKey: Hashable, Sendable {
         let sourceFingerprint: String
         let liveFileSystemID: SMBFileSystemID
@@ -37,6 +39,7 @@ public actor SnapshotMountManager {
         let id: UUID
         let record: RegistryRecord
         let task: Task<MountedSnapshot, Error>
+        var waiterIDs: Set<UUID>
     }
 
     private struct MountedSnapshot: Sendable {
@@ -60,6 +63,7 @@ public actor SnapshotMountManager {
     }
 
     private let commandRunner: any SMBCommandRunning
+    private let inspectFileSystem: FileSystemInspector
     public nonisolated let mountRoot: URL
     public nonisolated let maximumCachedMounts: Int
     public nonisolated let idleLifetime: TimeInterval
@@ -83,7 +87,22 @@ public actor SnapshotMountManager {
         idleLifetime: TimeInterval = 90
     ) {
         self.commandRunner = commandRunner
+        self.inspectFileSystem = SMBSystemInspection.mountedFileSystem
         self.mountRoot = (mountRoot ?? Self.defaultMountRoot()).standardizedFileURL
+        self.maximumCachedMounts = min(3, max(1, maximumCachedMounts))
+        self.idleLifetime = idleLifetime.isFinite ? max(1, idleLifetime) : 90
+    }
+
+    init(
+        commandRunner: any SMBCommandRunning,
+        mountRoot: URL,
+        maximumCachedMounts: Int = 3,
+        idleLifetime: TimeInterval = 90,
+        inspectFileSystem: @escaping FileSystemInspector
+    ) {
+        self.commandRunner = commandRunner
+        self.inspectFileSystem = inspectFileSystem
+        self.mountRoot = mountRoot.standardizedFileURL
         self.maximumCachedMounts = min(3, max(1, maximumCachedMounts))
         self.idleLifetime = idleLifetime.isFinite ? max(1, idleLifetime) : 90
     }
@@ -93,6 +112,9 @@ public actor SnapshotMountManager {
         entries.values.reduce(into: 0) { $0 += $1.leaseIDs.count }
     }
     var retainedMountCount: Int { retainedMountPaths.count }
+    var pendingLeaseCount: Int {
+        mountOperations.values.reduce(into: 0) { $0 += $1.waiterIDs.count }
+    }
 
     /// Reconciles the crash-recovery registry and normally ejects every stale,
     /// app-owned snapshot mount before the first browsing lease is requested.
@@ -120,19 +142,20 @@ public actor SnapshotMountManager {
                 continue
             }
 
-            if SMBSystemInspection.isExactMountPoint(candidate) {
+            if isExactMountPoint(candidate) {
                 inspectedMountPaths.insert(candidate.path)
                 let verification = await Self.verifyMountedSnapshot(
                     at: candidate,
                     expectedToken: record.snapshotToken,
-                    commandRunner: commandRunner
+                    commandRunner: commandRunner,
+                    inspectFileSystem: inspectFileSystem
                 )
                 guard verification == nil else {
                     registerRetainedMount(at: candidate)
                     issues.append(.init(path: candidate.path, message: verification!))
                     continue
                 }
-                let outcome = await Self.unmount(candidate, commandRunner: commandRunner)
+                let outcome = await Self.unmount(candidate, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem)
                 switch outcome {
                 case .unmounted:
                     retainedMountPaths.remove(candidate.standardizedFileURL.path)
@@ -181,13 +204,14 @@ public actor SnapshotMountManager {
                 if let verification = await Self.verifyMountedSnapshot(
                     at: mounted.mountPoint,
                     expectedToken: nil,
-                    commandRunner: commandRunner
+                    commandRunner: commandRunner,
+                    inspectFileSystem: inspectFileSystem
                 ) {
                     registerRetainedMount(at: mounted.mountPoint)
                     issues.append(.init(path: mounted.mountPoint.path, message: verification))
                     continue
                 }
-                switch await Self.unmount(mounted.mountPoint, commandRunner: commandRunner) {
+                switch await Self.unmount(mounted.mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem) {
                 case .unmounted:
                     retainedMountPaths.remove(mounted.mountPoint.standardizedFileURL.path)
                     if !Self.removeEmptyOwnedDirectory(mounted.mountPoint) {
@@ -219,6 +243,7 @@ public actor SnapshotMountManager {
         snapshot: SnapshotDescriptor,
         on liveMount: LiveSMBMount
     ) async throws -> SnapshotLease {
+        try Task.checkCancellation()
         try loadStorageIfNeeded()
         try validate(liveMount: liveMount)
         let key = CacheKey(
@@ -235,45 +260,61 @@ public actor SnapshotMountManager {
         }
 
         if var entry = entries[key] {
-            if let verification = await Self.verifyMountedSnapshot(
-                at: entry.rootURL,
-                expectedToken: entry.snapshot.token,
-                expectedFileSystemID: entry.mountedFileSystemID,
-                expectedSource: entry.liveMount.source,
-                commandRunner: commandRunner
-            ) {
-                expirationTasks.removeValue(forKey: key)?.cancel()
-                entries.removeValue(forKey: key)
-                if !SMBSystemInspection.isExactMountPoint(entry.rootURL) {
-                    registry.removeValue(forKey: entry.registryID)
-                    _ = Self.removeEmptyOwnedDirectory(entry.rootURL)
-                    try persistRegistry()
-                    return try await lease(snapshot: snapshot, on: liveMount)
+            // Reserve the lease before verification suspends the actor. Other
+            // requests and releases must update the current reference count.
+            let lease = makeLease(for: key, entry: &entry)
+            do {
+                let verification = await Self.verifyMountedSnapshot(
+                    at: entry.rootURL,
+                    expectedToken: entry.snapshot.token,
+                    expectedFileSystemID: entry.mountedFileSystemID,
+                    expectedSource: entry.liveMount.source,
+                    commandRunner: commandRunner,
+                    inspectFileSystem: inspectFileSystem
+                )
+                try Task.checkCancellation()
+                guard entries[key]?.registryID == entry.registryID else {
+                    throw SnapshotMountManagerError.cachedMountChanged(
+                        "The cached snapshot was invalidated during verification."
+                    )
                 }
-                // An exact mount now has a different identity. Keep its crash
-                // recovery record and refuse to touch it automatically.
-                registerRetainedMount(at: entry.rootURL)
-                throw SnapshotMountManagerError.cachedMountChanged(verification)
+                if let verification {
+                    expirationTasks.removeValue(forKey: key)?.cancel()
+                    entries.removeValue(forKey: key)
+                    if !isExactMountPoint(entry.rootURL) {
+                        registry.removeValue(forKey: entry.registryID)
+                        _ = Self.removeEmptyOwnedDirectory(entry.rootURL)
+                        try persistRegistry()
+                        await lease.release()
+                        return try await self.lease(snapshot: snapshot, on: liveMount)
+                    }
+                    registerRetainedMount(at: entry.rootURL)
+                    throw SnapshotMountManagerError.cachedMountChanged(verification)
+                }
+                return lease
+            } catch {
+                await lease.release()
+                throw error
             }
-            return makeLease(for: key, entry: &entry)
         }
 
         if let operation = mountOperations[key] {
-            do {
-                let mounted = try await operation.task.value
-                try finishMountOperation(key: key, operation: operation, result: mounted)
-            } catch {
-                try finishFailedMountOperation(key: key, operation: operation)
-                if let managerError = error as? SnapshotMountManagerError {
-                    throw managerError
-                }
-                throw SnapshotMountManagerError.mountFailed(error.localizedDescription)
+            if operation.task.isCancelled {
+                try await settleMountOperation(key: key, operation: operation)
+                try Task.checkCancellation()
+                return try await lease(snapshot: snapshot, on: liveMount)
             }
-            try Task.checkCancellation()
+            try await waitForMount(key: key, operation: operation)
             return try await lease(snapshot: snapshot, on: liveMount)
         }
 
         try await makeCacheRoom()
+        try Task.checkCancellation()
+        // Cache eviction can suspend this actor while another caller starts
+        // the same mount. Reuse it instead of overwriting its operation.
+        if entries[key] != nil || mountOperations[key] != nil || ejectionOperations[key] != nil {
+            return try await lease(snapshot: snapshot, on: liveMount)
+        }
         let record = try prepareMountDirectory(for: key)
         let task = Task {
             try await Self.mountAndVerify(
@@ -281,25 +322,49 @@ public actor SnapshotMountManager {
                 liveMount: liveMount,
                 at: URL(fileURLWithPath: record.mountPath, isDirectory: true),
                 registryID: record.id,
-                commandRunner: commandRunner
+                commandRunner: commandRunner,
+                inspectFileSystem: inspectFileSystem
             )
         }
-        let operation = MountOperation(id: UUID(), record: record, task: task)
+        let operation = MountOperation(id: UUID(), record: record, task: task, waiterIDs: [])
         mountOperations[key] = operation
+        try await waitForMount(key: key, operation: operation)
+        return try await lease(snapshot: snapshot, on: liveMount)
+    }
 
+    private func waitForMount(key: CacheKey, operation: MountOperation) async throws {
+        let waiterID = UUID()
+        mountOperations[key]?.waiterIDs.insert(waiterID)
+        try await withTaskCancellationHandler {
+            do {
+                let mounted = try await operation.task.value
+                try finishMountOperation(key: key, operation: operation, result: mounted)
+            } catch {
+                try finishFailedMountOperation(key: key, operation: operation)
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                if let managerError = error as? SnapshotMountManagerError { throw managerError }
+                throw SnapshotMountManagerError.mountFailed(error.localizedDescription)
+            }
+            try Task.checkCancellation()
+        } onCancel: {
+            Task { await self.cancelMountWaiter(key: key, operationID: operation.id, waiterID: waiterID) }
+        }
+    }
+
+    private func cancelMountWaiter(key: CacheKey, operationID: UUID, waiterID: UUID) {
+        guard var operation = mountOperations[key], operation.id == operationID else { return }
+        operation.waiterIDs.remove(waiterID)
+        mountOperations[key] = operation
+        if operation.waiterIDs.isEmpty { operation.task.cancel() }
+    }
+
+    private func settleMountOperation(key: CacheKey, operation: MountOperation) async throws {
         do {
-            let mounted = try await task.value
+            let mounted = try await operation.task.value
             try finishMountOperation(key: key, operation: operation, result: mounted)
         } catch {
             try finishFailedMountOperation(key: key, operation: operation)
-            if error is CancellationError { throw error }
-            if let managerError = error as? SnapshotMountManagerError {
-                throw managerError
-            }
-            throw SnapshotMountManagerError.mountFailed(error.localizedDescription)
         }
-        try Task.checkCancellation()
-        return try await lease(snapshot: snapshot, on: liveMount)
     }
 
     /// Ejects every currently unused cache entry. Active leases are untouched.
@@ -372,6 +437,10 @@ public actor SnapshotMountManager {
             ejecting: ejectionOperations.count,
             retained: retainedMountPaths.count
         ) >= maximumCachedMounts {
+            if let cancelled = mountOperations.first(where: { $0.value.task.isCancelled }) {
+                try await settleMountOperation(key: cancelled.key, operation: cancelled.value)
+                continue
+            }
             if let ejection = ejectionOperations.first {
                 let outcome = await ejection.value.task.value
                 finalizeEjection(key: ejection.key, operation: ejection.value, outcome: outcome)
@@ -399,7 +468,7 @@ public actor SnapshotMountManager {
         let operation = EjectionOperation(
             id: UUID(),
             entry: entry,
-            task: Task { await Self.unmountVerified(entry, commandRunner: commandRunner) }
+            task: Task { await Self.unmountVerified(entry, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem) }
         )
         ejectionOperations[key] = operation
         let outcome = await operation.task.value
@@ -484,12 +553,12 @@ public actor SnapshotMountManager {
         guard mountOperations[key]?.id == operation.id else { return }
         mountOperations.removeValue(forKey: key)
         let url = URL(fileURLWithPath: operation.record.mountPath, isDirectory: true)
-        if SMBSystemInspection.isExactMountPoint(url) {
+        if isExactMountPoint(url) {
             registerRetainedMount(at: url)
             return
         }
         retainedMountPaths.remove(url.standardizedFileURL.path)
-        if !SMBSystemInspection.isExactMountPoint(url), Self.removeEmptyOwnedDirectory(url) {
+        if !isExactMountPoint(url), Self.removeEmptyOwnedDirectory(url) {
             registry.removeValue(forKey: operation.record.id)
             try persistRegistry()
         }
@@ -547,10 +616,19 @@ public actor SnapshotMountManager {
         return record
     }
 
+    private func isExactMountPoint(_ url: URL) -> Bool {
+        Self.isExactMountPoint(url, inspectFileSystem: inspectFileSystem)
+    }
+
+    private static func isExactMountPoint(_ url: URL, inspectFileSystem: FileSystemInspector) -> Bool {
+        guard let information = try? inspectFileSystem(url) else { return false }
+        return information.mountPoint.standardizedFileURL == url.standardizedFileURL
+    }
+
     private func validate(liveMount: LiveSMBMount) throws {
         let current: SMBMountStat
         do {
-            current = try SMBSystemInspection.mountedFileSystem(containing: liveMount.mountPoint)
+            current = try inspectFileSystem(liveMount.mountPoint)
         } catch {
             throw SnapshotMountManagerError.liveShareUnavailable
         }
@@ -646,7 +724,8 @@ public actor SnapshotMountManager {
         liveMount: LiveSMBMount,
         at mountPoint: URL,
         registryID: UUID,
-        commandRunner: any SMBCommandRunning
+        commandRunner: any SMBCommandRunning,
+        inspectFileSystem: @escaping FileSystemInspector
     ) async throws -> MountedSnapshot {
         do {
             return try await performMountAndVerify(
@@ -654,12 +733,13 @@ public actor SnapshotMountManager {
                 liveMount: liveMount,
                 at: mountPoint,
                 registryID: registryID,
-                commandRunner: commandRunner
+                commandRunner: commandRunner,
+                inspectFileSystem: inspectFileSystem
             )
         } catch {
             guard Task.isCancelled else { throw error }
-            if SMBSystemInspection.isExactMountPoint(mountPoint) {
-                switch await unmountIgnoringCancellation(mountPoint, commandRunner: commandRunner) {
+            if isExactMountPoint(mountPoint, inspectFileSystem: inspectFileSystem) {
+                switch await unmountIgnoringCancellation(mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem) {
                 case .unmounted:
                     break
                 case let .failed(message):
@@ -677,7 +757,8 @@ public actor SnapshotMountManager {
         liveMount: LiveSMBMount,
         at mountPoint: URL,
         registryID: UUID,
-        commandRunner: any SMBCommandRunning
+        commandRunner: any SMBCommandRunning,
+        inspectFileSystem: @escaping FileSystemInspector
     ) async throws -> MountedSnapshot {
         guard SMBSystemInspection.isOwnedDirectory(mountPoint, requireEmpty: true) else {
             throw SnapshotMountManagerError.unsafeMountDirectory
@@ -698,14 +779,17 @@ public actor SnapshotMountManager {
             sourceRawValue: shareRootSource.rawValue,
             liveMount: liveMount,
             at: mountPoint,
-            commandRunner: commandRunner
+            commandRunner: commandRunner,
+            exactMountExists: { isExactMountPoint($0, inspectFileSystem: inspectFileSystem) },
+            inspectFileSystem: inspectFileSystem
         )
         var mountedInformation = try await verifiedMountInformation(
             at: mountPoint,
             snapshot: snapshot,
             expectedSource: shareRootSource,
             invocationFailures: probeFailures,
-            commandRunner: commandRunner
+            commandRunner: commandRunner,
+            inspectFileSystem: inspectFileSystem
         )
 
         do {
@@ -715,7 +799,7 @@ public actor SnapshotMountManager {
                 snapshot: snapshot
             )
         } catch {
-            switch await unmount(mountPoint, commandRunner: commandRunner) {
+            switch await unmount(mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem) {
             case .unmounted:
                 throw error
             case let .failed(message):
@@ -729,7 +813,7 @@ public actor SnapshotMountManager {
         // replace the probe with the exact validated source so Finder and every
         // lease are physically unable to navigate into sibling share folders.
         if !liveMount.source.subpathComponents.isEmpty {
-            switch await unmount(mountPoint, commandRunner: commandRunner) {
+            switch await unmount(mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem) {
             case .unmounted:
                 break
             case let .failed(message):
@@ -746,14 +830,17 @@ public actor SnapshotMountManager {
                 sourceRawValue: liveMount.source.rawValue,
                 liveMount: liveMount,
                 at: mountPoint,
-                commandRunner: commandRunner
+                commandRunner: commandRunner,
+                exactMountExists: { isExactMountPoint($0, inspectFileSystem: inspectFileSystem) },
+                inspectFileSystem: inspectFileSystem
             )
             mountedInformation = try await verifiedMountInformation(
                 at: mountPoint,
                 snapshot: snapshot,
                 expectedSource: liveMount.source,
                 invocationFailures: exactFailures,
-                commandRunner: commandRunner
+                commandRunner: commandRunner,
+                inspectFileSystem: inspectFileSystem
             )
         }
 
@@ -776,7 +863,8 @@ public actor SnapshotMountManager {
         exactMountExists: @escaping @Sendable (URL) -> Bool = {
             SMBSystemInspection.isExactMountPoint($0)
         },
-        cancellationUnmount: (@Sendable (URL) async -> String?)? = nil
+        cancellationUnmount: (@Sendable (URL) async -> String?)? = nil,
+        inspectFileSystem: @escaping FileSystemInspector = SMBSystemInspection.mountedFileSystem
     ) async throws -> [String] {
         let options = [
             "rdonly", "nobrowse", "nodev", "nosuid", "noexec", "soft",
@@ -816,7 +904,8 @@ public actor SnapshotMountManager {
                     } else {
                         switch await unmountIgnoringCancellation(
                             mountPoint,
-                            commandRunner: commandRunner
+                            commandRunner: commandRunner,
+                            inspectFileSystem: inspectFileSystem
                         ) {
                         case .unmounted:
                             failure = nil
@@ -843,7 +932,7 @@ public actor SnapshotMountManager {
             if attempt == 0, !exactMountExists(mountPoint) {
                 try await Task.sleep(for: .milliseconds(450))
                 try Task.checkCancellation()
-                guard let current = try? SMBSystemInspection.mountedFileSystem(containing: liveMount.mountPoint),
+                guard let current = try? inspectFileSystem(liveMount.mountPoint),
                       current.mountPoint == liveMount.mountPoint,
                       current.fileSystemID == liveMount.fileSystemID,
                       current.fileSystemType == "smbfs",
@@ -858,10 +947,11 @@ public actor SnapshotMountManager {
 
     private static func unmountIgnoringCancellation(
         _ mountPoint: URL,
-        commandRunner: any SMBCommandRunning
+        commandRunner: any SMBCommandRunning,
+        inspectFileSystem: @escaping FileSystemInspector
     ) async -> EjectionOutcome {
         await Task.detached(priority: .utility) {
-            await Self.unmount(mountPoint, commandRunner: commandRunner)
+            await Self.unmount(mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem)
         }.value
     }
 
@@ -870,26 +960,28 @@ public actor SnapshotMountManager {
         snapshot: SnapshotDescriptor,
         expectedSource: SMBMountSource,
         invocationFailures: [String],
-        commandRunner: any SMBCommandRunning
+        commandRunner: any SMBCommandRunning,
+        inspectFileSystem: @escaping FileSystemInspector
     ) async throws -> SMBMountStat {
         if let verificationError = await verifyMountedSnapshot(
             at: mountPoint,
             expectedToken: snapshot.token,
             expectedFileSystemID: nil,
             expectedSource: expectedSource,
-            commandRunner: commandRunner
+            commandRunner: commandRunner,
+            inspectFileSystem: inspectFileSystem
         ) {
             var detail = invocationFailures.last.map { "\($0) \(verificationError)" } ?? verificationError
-            if SMBSystemInspection.isExactMountPoint(mountPoint),
-               case let .failed(message) = await unmount(mountPoint, commandRunner: commandRunner) {
+            if isExactMountPoint(mountPoint, inspectFileSystem: inspectFileSystem),
+               case let .failed(message) = await unmount(mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem) {
                 detail += " The unverified volume was retained because it could not be ejected normally: \(message)"
             }
             throw SnapshotMountManagerError.mountVerificationFailed(detail)
         }
 
-        guard let information = try? SMBSystemInspection.mountedFileSystem(containing: mountPoint),
+        guard let information = try? inspectFileSystem(mountPoint),
               information.mountPoint == mountPoint.standardizedFileURL else {
-            _ = await unmount(mountPoint, commandRunner: commandRunner)
+            _ = await unmount(mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem)
             throw SnapshotMountManagerError.mountVerificationFailed(
                 "The historical volume identity changed during verification."
             )
@@ -939,9 +1031,10 @@ public actor SnapshotMountManager {
         expectedToken: String?,
         expectedFileSystemID: SMBFileSystemID? = nil,
         expectedSource: SMBMountSource? = nil,
-        commandRunner: any SMBCommandRunning
+        commandRunner: any SMBCommandRunning,
+        inspectFileSystem: @escaping FileSystemInspector
     ) async -> String? {
-        guard let information = try? SMBSystemInspection.mountedFileSystem(containing: mountPoint),
+        guard let information = try? inspectFileSystem(mountPoint),
               information.mountPoint == mountPoint.standardizedFileURL,
               information.fileSystemType == "smbfs" else {
             return "The expected SMB snapshot volume is not mounted."
@@ -994,16 +1087,17 @@ public actor SnapshotMountManager {
 
     private static func unmount(
         _ mountPoint: URL,
-        commandRunner: any SMBCommandRunning
+        commandRunner: any SMBCommandRunning,
+        inspectFileSystem: @escaping FileSystemInspector
     ) async -> EjectionOutcome {
-        guard SMBSystemInspection.isExactMountPoint(mountPoint) else { return .unmounted }
+        guard isExactMountPoint(mountPoint, inspectFileSystem: inspectFileSystem) else { return .unmounted }
         do {
             let result = try await commandRunner.run(
                 .unmount,
                 arguments: [mountPoint.path],
                 timeout: 30
             )
-            if !SMBSystemInspection.isExactMountPoint(mountPoint) { return .unmounted }
+            if !isExactMountPoint(mountPoint, inspectFileSystem: inspectFileSystem) { return .unmounted }
             let diagnostic = result.standardErrorString.smbTrimmedDiagnostic
             return .failed(diagnostic.isEmpty
                 ? "The snapshot volume could not be ejected normally."
@@ -1011,26 +1105,28 @@ public actor SnapshotMountManager {
         } catch {
             // Reconcile timeout/cancellation with actual mount state; the tool
             // may have completed just as the timeout fired.
-            if !SMBSystemInspection.isExactMountPoint(mountPoint) { return .unmounted }
+            if !isExactMountPoint(mountPoint, inspectFileSystem: inspectFileSystem) { return .unmounted }
             return .failed("The snapshot volume could not be ejected normally: \(error.localizedDescription)")
         }
     }
 
     private static func unmountVerified(
         _ entry: CacheEntry,
-        commandRunner: any SMBCommandRunning
+        commandRunner: any SMBCommandRunning,
+        inspectFileSystem: @escaping FileSystemInspector
     ) async -> EjectionOutcome {
-        guard SMBSystemInspection.isExactMountPoint(entry.rootURL) else { return .unmounted }
+        guard isExactMountPoint(entry.rootURL, inspectFileSystem: inspectFileSystem) else { return .unmounted }
         if let verification = await verifyMountedSnapshot(
             at: entry.rootURL,
             expectedToken: entry.snapshot.token,
             expectedFileSystemID: entry.mountedFileSystemID,
             expectedSource: entry.liveMount.source,
-            commandRunner: commandRunner
+            commandRunner: commandRunner,
+            inspectFileSystem: inspectFileSystem
         ) {
             return .failed("Refused to eject a mount whose identity changed. \(verification)")
         }
-        return await unmount(entry.rootURL, commandRunner: commandRunner)
+        return await unmount(entry.rootURL, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem)
     }
 
     private static func removeEmptyOwnedDirectory(_ url: URL) -> Bool {

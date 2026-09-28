@@ -4,14 +4,22 @@ struct SnapshotTimelineView: View {
     @ObservedObject var model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiateWithoutColor
-    @State private var lastScrubbedID: String?
+    @State private var scrubbedSelection: Selection?
+
+    private enum Selection {
+        case present
+        case snapshot(String)
+    }
 
     var body: some View {
         GeometryReader { geometry in
             ZStack {
                 timelineCanvas(size: geometry.size)
-                    .contentShape(Rectangle())
-                    .gesture(scrubGesture(size: geometry.size))
+                    .overlay {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .gesture(scrubGesture(size: geometry.size))
+                    }
 
                 majorLabels(size: geometry.size)
                 selectedLabel(size: geometry.size)
@@ -57,8 +65,9 @@ struct SnapshotTimelineView: View {
     private func timelineCanvas(size: CGSize) -> some View {
         Canvas { context, canvasSize in
             let railX = canvasSize.width - 18
-            let top = topInset
-            let bottom = canvasSize.height - bottomInset
+            let geometry = timelineGeometry(size: canvasSize)
+            let top = geometry.top
+            let bottom = geometry.bottom
             let count = model.snapshots.count
             let majorStride = max(1, Int(ceil(Double(max(count, 1)) / 6.0)))
 
@@ -116,11 +125,14 @@ struct SnapshotTimelineView: View {
         let stride = max(1, Int(ceil(Double(max(count, 1)) / 5.0)))
 
         return ZStack {
-            Text("Now")
-                .font(.caption2.weight(effectiveSnapshotID == nil ? .bold : .medium))
-                .foregroundStyle(effectiveSnapshotID == nil ? .white : .white.opacity(0.7))
-                .frame(width: max(34, size.width - 28), alignment: .trailing)
-                .position(x: (size.width - 28) / 2, y: size.height - bottomInset - 10)
+            Button("Now") {
+                model.selectSnapshot(id: nil)
+            }
+            .buttonStyle(.plain)
+            .font(.caption2.weight(effectiveSnapshotID == nil ? .bold : .medium))
+            .foregroundStyle(effectiveSnapshotID == nil ? .white : .white.opacity(0.7))
+            .frame(width: max(34, size.width - 28), alignment: .trailing)
+            .position(x: (size.width - 28) / 2, y: timelineGeometry(size: size).bottom - 10)
 
             ForEach(Array(model.snapshots.enumerated()), id: \.element.id) { index, snapshot in
                 if index.isMultiple(of: stride) || index == count - 1 {
@@ -133,11 +145,11 @@ struct SnapshotTimelineView: View {
                             .lineLimit(1)
                             .frame(width: max(34, size.width - 31), alignment: .trailing)
                             .position(x: (size.width - 31) / 2, y: y)
+                            .allowsHitTesting(false)
                     }
                 }
             }
         }
-        .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
@@ -168,70 +180,39 @@ struct SnapshotTimelineView: View {
     private func scrubGesture(size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
-                selectNearestSnapshot(to: value.location.y, size: size)
+                scrubbedSelection = selection(at: value.location.y, size: size)
             }
-            .onEnded { _ in
-                let selectedID = lastScrubbedID
-                lastScrubbedID = nil
-                if selectedID == "present" {
+            .onEnded { value in
+                let target = selection(at: value.location.y, size: size)
+                scrubbedSelection = nil
+                switch target {
+                case .present:
                     model.selectSnapshot(id: nil)
-                } else if let selectedID {
-                    model.selectSnapshot(id: selectedID)
+                case .snapshot(let id):
+                    model.selectSnapshot(id: id)
                 }
             }
     }
 
-    private func selectNearestSnapshot(to y: CGFloat, size: CGSize) {
-        let bottom = size.height - bottomInset
-        let top = topInset
-        let count = model.snapshots.count
-
-        guard count > 0, y < bottom - 8 else {
-            if lastScrubbedID != "present" {
-                lastScrubbedID = "present"
-            }
-            return
+    private func selection(at y: CGFloat, size: CGSize) -> Selection {
+        guard let index = timelineGeometry(size: size).snapshotIndex(at: y) else {
+            return .present
         }
-
-        let normalized = min(max((bottom - y) / max(bottom - top, 1), 0), 1)
-        let rawIndex = Int(round(normalized * CGFloat(count))) - 1
-        let index = min(max(rawIndex, 0), count - 1)
-        guard let available = nearestAvailableIndex(to: index) else { return }
-        let id = model.snapshots[available].id
-        guard lastScrubbedID != id else { return }
-        lastScrubbedID = id
-    }
-
-    private func nearestAvailableIndex(to index: Int) -> Int? {
-        guard model.snapshots.indices.contains(index) else { return nil }
-        if !model.unavailableSnapshotIDs.contains(model.snapshots[index].id) { return index }
-
-        for distance in 1..<model.snapshots.count {
-            let newer = index - distance
-            if model.snapshots.indices.contains(newer),
-               !model.unavailableSnapshotIDs.contains(model.snapshots[newer].id) {
-                return newer
-            }
-            let older = index + distance
-            if model.snapshots.indices.contains(older),
-               !model.unavailableSnapshotIDs.contains(model.snapshots[older].id) {
-                return older
-            }
-        }
-        return nil
+        return .snapshot(model.snapshots[index].id)
     }
 
     private func yPosition(forSnapshotAt index: Int, size: CGSize) -> CGFloat {
-        let count = max(model.snapshots.count, 1)
-        let bottom = size.height - bottomInset
-        let span = max(bottom - topInset, 1)
-        return bottom - CGFloat(index + 1) / CGFloat(count) * span
+        timelineGeometry(size: size).yPosition(forSnapshotAt: index)
+    }
+
+    private func timelineGeometry(size: CGSize) -> SnapshotTimelineGeometry {
+        SnapshotTimelineGeometry(snapshotCount: model.snapshots.count, height: size.height)
     }
 
     private func selectedY(size: CGSize) -> CGFloat {
         guard let snapshot = effectiveSnapshot,
               let index = model.snapshots.firstIndex(of: snapshot) else {
-            return size.height - bottomInset
+            return timelineGeometry(size: size).bottom
         }
         return yPosition(forSnapshotAt: index, size: size)
     }
@@ -246,15 +227,36 @@ struct SnapshotTimelineView: View {
     }
 
     private var effectiveSnapshotID: String? {
-        guard let lastScrubbedID else { return model.displayedSnapshot?.id }
-        return lastScrubbedID == "present" ? nil : lastScrubbedID
+        switch scrubbedSelection {
+        case .present: nil
+        case .snapshot(let id): id
+        case nil: model.displayedSnapshot?.id
+        }
     }
 
     private var effectiveSnapshot: SnapshotDescriptor? {
         guard let effectiveSnapshotID else { return nil }
         return model.snapshots.first { $0.id == effectiveSnapshotID }
     }
+}
 
-    private var topInset: CGFloat { 25 }
-    private var bottomInset: CGFloat { 30 }
+/// Drawing and hit testing share the same spacing, including the Present tick.
+struct SnapshotTimelineGeometry {
+    let snapshotCount: Int
+    let height: CGFloat
+
+    var top: CGFloat { 25 }
+    var bottom: CGFloat { height - 30 }
+    private var spacing: CGFloat { max(bottom - top, 1) / CGFloat(max(snapshotCount, 1)) }
+
+    func yPosition(forSnapshotAt index: Int) -> CGFloat {
+        bottom - CGFloat(index + 1) * spacing
+    }
+
+    func snapshotIndex(at y: CGFloat) -> Int? {
+        guard snapshotCount > 0 else { return nil }
+        let tick = Int(((bottom - min(max(y, top), bottom)) / spacing).rounded())
+        guard tick > 0 else { return nil }
+        return min(tick - 1, snapshotCount - 1)
+    }
 }

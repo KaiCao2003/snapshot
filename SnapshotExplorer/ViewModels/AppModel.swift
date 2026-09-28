@@ -135,10 +135,13 @@ final class AppModel: ObservableObject {
     @Published private(set) var missingLocationMessage: String?
     @Published private(set) var versionNotice: String?
     @Published private(set) var unavailableSnapshotIDs: Set<String> = []
-    @Published private(set) var isChangingVersion = false
+    private struct VersionRequest {
+        let snapshot: SnapshotDescriptor?
+    }
+
+    @Published private var versionRequest: VersionRequest?
     @Published private(set) var recoveryActivity: RecoveryActivity = .idle
     @Published var selectedShareID: String?
-    @Published var selectedSnapshotID: String?
     @Published var selectedItemIDs: Set<BrowserItem.ID> = []
     @Published var searchText = "" {
         didSet {
@@ -175,7 +178,6 @@ final class AppModel: ObservableObject {
     private var listingTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
     private var exitCleanupTask: Task<Void, Never>?
-    private var versionGeneration = 0
     private var browseGeneration = 0
     private var catalogGeneration = 0
     private var listingGeneration = 0
@@ -210,6 +212,11 @@ final class AppModel: ObservableObject {
     }
     var canRecover: Bool { canStartRecovery && !selectedItemIDs.isEmpty }
     var isHistorical: Bool { displayedSnapshot != nil }
+    var isChangingVersion: Bool { versionRequest != nil }
+    var selectedSnapshotID: String? {
+        if let versionRequest { return versionRequest.snapshot?.id }
+        return displayedSnapshot?.id
+    }
 
     var directoryCountDescription: String {
         let count = items.count
@@ -270,7 +277,7 @@ final class AppModel: ObservableObject {
     }
 
     func shutdown() async {
-        versionTask?.cancel()
+        cancelVersionChange()
         catalogTask?.cancel()
         browseTask?.cancel()
         listingTask?.cancel()
@@ -343,7 +350,6 @@ final class AppModel: ObservableObject {
         timeTravelLocation = .root
         contentState = .noShare
         catalogState = .idle
-        selectedSnapshotID = nil
         displayedSnapshot = nil
         versionNotice = nil
         unavailableSnapshotIDs = []
@@ -366,7 +372,6 @@ final class AppModel: ObservableObject {
         selectedShareID = id
         activeMount = share.mount
         activeRootURL = share.mount.mountPoint
-        selectedSnapshotID = nil
         displayedSnapshot = nil
         snapshots = []
         items = []
@@ -379,7 +384,6 @@ final class AppModel: ObservableObject {
         missingLocationMessage = nil
         versionNotice = nil
         unavailableSnapshotIDs = []
-        isChangingVersion = false
         contentState = .loading
         catalogState = .loading
 
@@ -401,7 +405,6 @@ final class AppModel: ObservableObject {
         invalidateBrowsing()
 
         selectedShareID = nil
-        selectedSnapshotID = nil
         displayedSnapshot = nil
         activeMount = nil
         activeRootURL = nil
@@ -416,7 +419,6 @@ final class AppModel: ObservableObject {
         missingLocationMessage = nil
         versionNotice = nil
         unavailableSnapshotIDs = []
-        isChangingVersion = false
         contentState = .noShare
         catalogState = .idle
 
@@ -440,32 +442,31 @@ final class AppModel: ObservableObject {
     }
 
     func selectSnapshot(id: String?) {
-        guard id != selectedSnapshotID else { return }
-        if let id, unavailableSnapshotIDs.contains(id) { return }
-        let target = id.flatMap { requestedID in
-            snapshots.first { $0.id == requestedID }
-        }
-        guard id == nil || target != nil else { return }
+        requestVersion(id: id, older: nil)
+    }
 
-        isChangingVersion = true
-        selectedSnapshotID = id
-        versionTask?.cancel()
-        browseTask?.cancel()
-        browseGeneration += 1
-        isLoadingDirectory = false
-        versionGeneration += 1
-        let generation = versionGeneration
-        versionTask = Task {
-            do {
-                try await Task.sleep(for: .milliseconds(250))
-                try Task.checkCancellation()
-                await switchVersion(to: target, generation: generation)
-            } catch is CancellationError {
-                // The next selection owns the progress state.
-            } catch {
-                finishVersionFailure(error, generation: generation)
-            }
+    private func requestVersion(id: String?, older: Bool?) {
+        guard activeMount != nil else { return }
+        versionNotice = nil
+        if id == displayedSnapshot?.id {
+            cancelVersionChange()
+            return
         }
+        guard id != selectedSnapshotID else { return }
+
+        let versions: [SnapshotDescriptor?] = [nil] + snapshots.map { Optional($0) }
+        guard let targetIndex = versions.firstIndex(where: { $0?.id == id }) else { return }
+        let displayedIndex = versions.firstIndex { $0?.id == displayedSnapshot?.id } ?? 0
+        let candidates = (older ?? (targetIndex > displayedIndex))
+            ? Array(versions[targetIndex...])
+            : Array(versions[...targetIndex].reversed())
+        startVersionChange(candidates)
+    }
+
+    func cancelVersionChange() {
+        versionTask?.cancel()
+        versionRequest = nil
+        versionNotice = nil
     }
 
     func stepSnapshot(older: Bool) {
@@ -473,9 +474,44 @@ final class AppModel: ObservableObject {
             .filter { !unavailableSnapshotIDs.contains($0.id) }
             .map(\.id)
         let currentIndex = ids.firstIndex { $0 == selectedSnapshotID } ?? 0
-        let delta = older ? 1 : -1
-        let nextIndex = min(max(currentIndex + delta, 0), ids.count - 1)
-        selectSnapshot(id: ids[nextIndex])
+        let nextIndex = currentIndex + (older ? 1 : -1)
+        guard ids.indices.contains(nextIndex) else { return }
+        requestVersion(id: ids[nextIndex], older: older)
+    }
+
+    private func startVersionChange(_ candidates: [SnapshotDescriptor?]) {
+        guard let mount = activeMount, let first = candidates.first else { return }
+        versionTask?.cancel()
+        versionRequest = VersionRequest(snapshot: first)
+        // One click owns one task, including any unavailable dates it skips.
+        // The displayed folder remains usable until a replacement is ready.
+        versionTask = Task {
+            defer {
+                if !Task.isCancelled { versionRequest = nil }
+            }
+            for candidate in candidates {
+                guard !Task.isCancelled else { return }
+                if let candidate, unavailableSnapshotIDs.contains(candidate.id) { continue }
+                versionRequest = VersionRequest(snapshot: candidate)
+                do {
+                    try await switchVersion(to: candidate, on: mount)
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    if let candidate,
+                       let mountError = error as? SnapshotMountManagerError,
+                       case .snapshotDoesNotContainSubpath = mountError {
+                        unavailableSnapshotIDs.insert(candidate.id)
+                        versionNotice = "Skipping versions that do not contain this share’s folder…"
+                        continue
+                    }
+                    versionNotice = nil
+                    presentedIssue = .snapshots(error)
+                    return
+                }
+            }
+            versionNotice = "No available version in this direction contains this share’s folder."
+        }
     }
 
     func open(_ item: BrowserItem) {
@@ -667,12 +703,7 @@ final class AppModel: ObservableObject {
 
     private func loadCurrentFolder() async {
         guard let root = activeRootURL else { return }
-        if isChangingVersion {
-            versionTask?.cancel()
-            versionGeneration += 1
-            selectedSnapshotID = displayedSnapshot?.id
-            isChangingVersion = false
-        }
+        cancelVersionChange()
         browseTask?.cancel()
         browseGeneration += 1
         let generation = browseGeneration
@@ -693,23 +724,7 @@ final class AppModel: ObservableObject {
                     beneath: root,
                     includesHiddenFiles: includesHidden
                 )
-                var loaded: [BrowserItem] = []
-                var publication = BrowserPublicationThrottle()
-                while let page = try await cursor.next() {
-                    try Task.checkCancellation()
-                    guard generation == browseGeneration, requestedLocation == location else { return }
-                    loaded.append(contentsOf: page)
-                    if publication.shouldPublish() {
-                        items = loaded
-                        contentState = .ready
-                    }
-                    await Task.yield()
-                }
-                try Task.checkCancellation()
-                guard generation == browseGeneration, requestedLocation == location else { return }
-                items = loaded
-                selectedItemIDs.formIntersection(Set(loaded.map(\.id)))
-                contentState = .ready
+                try await readPages(from: cursor, initialItems: [], generation: generation)
             } catch is CancellationError {
                 // Superseded navigation owns the state.
             } catch {
@@ -722,11 +737,32 @@ final class AppModel: ObservableObject {
         await browseTask?.value
     }
 
-    private func switchVersion(to snapshot: SnapshotDescriptor?, generation: Int) async {
-        guard let mount = activeMount else { return }
-        let oldLease = activeLease
-        var replacementLease: SnapshotLease?
+    private func readPages(
+        from cursor: BrowserDirectoryPageCursor,
+        initialItems: [BrowserItem],
+        generation: Int
+    ) async throws {
+        var loaded = initialItems
+        var publication = BrowserPublicationThrottle()
+        while let page = try await cursor.next() {
+            try Task.checkCancellation()
+            guard generation == browseGeneration else { return }
+            loaded.append(contentsOf: page)
+            if publication.shouldPublish() {
+                items = loaded
+                contentState = .ready
+            }
+            await Task.yield()
+        }
+        try Task.checkCancellation()
+        guard generation == browseGeneration else { return }
+        items = loaded
+        selectedItemIDs.formIntersection(Set(loaded.map(\.id)))
+        contentState = .ready
+    }
 
+    private func switchVersion(to snapshot: SnapshotDescriptor?, on mount: LiveSMBMount) async throws {
+        var replacementLease: SnapshotLease?
         do {
             let root: URL
             if let snapshot {
@@ -737,100 +773,55 @@ final class AppModel: ObservableObject {
                 root = mount.mountPoint
             }
             try Task.checkCancellation()
-
-            let requested = timeTravelLocation
-            let nearest = try await browserService.nearestExistingLocation(to: requested, beneath: root)
+            let nearest = try await browserService.nearestExistingLocation(to: timeTravelLocation, beneath: root)
             let cursor = try await browserService.pageCursor(
                 of: nearest.location,
                 beneath: root,
                 includesHiddenFiles: showsHiddenFiles
             )
-            var loaded = try await cursor.next() ?? []
+            let firstPage = try await cursor.next() ?? []
             try Task.checkCancellation()
-            guard generation == versionGeneration else {
-                if let replacementLease { await replacementLease.release() }
-                return
-            }
 
+            let oldLease = activeLease
+            browseTask?.cancel()
+            browseGeneration += 1
             activeLease = replacementLease
             replacementLease = nil
             activeRootURL = root
             displayedSnapshot = snapshot
-            selectedSnapshotID = snapshot?.id
             location = nearest.location
             missingLocationMessage = nearest.exactMatch
                 ? nil
                 : "This folder did not exist yet. Showing the nearest available parent."
             versionNotice = nil
-            items = loaded
+            items = firstPage
             selectedItemIDs.removeAll()
             contentState = .ready
-            isChangingVersion = false
-            // Remaining pages belong to a folder load, not the version task.
-            // Navigation/reload must be able to cancel them independently.
-            browseGeneration += 1
-            let folderGeneration = browseGeneration
-            let displayedLocation = nearest.location
+            versionRequest = nil
+
+            // After commit, navigation owns the remaining pages independently.
+            let generation = browseGeneration
             isLoadingDirectory = true
             browseTask = Task {
                 defer {
-                    if folderGeneration == browseGeneration { isLoadingDirectory = false }
+                    if generation == browseGeneration { isLoadingDirectory = false }
                 }
                 do {
-                    var publication = BrowserPublicationThrottle()
-                    while let page = try await cursor.next() {
-                        try Task.checkCancellation()
-                        guard folderGeneration == browseGeneration,
-                              location == displayedLocation, activeRootURL == root else { return }
-                        loaded.append(contentsOf: page)
-                        if publication.shouldPublish() { items = loaded }
-                        await Task.yield()
-                    }
-                    try Task.checkCancellation()
-                    guard folderGeneration == browseGeneration,
-                          location == displayedLocation, activeRootURL == root else { return }
-                    items = loaded
+                    try await readPages(from: cursor, initialItems: firstPage, generation: generation)
                 } catch is CancellationError {
-                    // A newer folder load owns the displayed rows.
+                    // Newer navigation owns the displayed rows.
                 } catch {
-                    guard folderGeneration == browseGeneration else { return }
+                    guard generation == browseGeneration else { return }
                     items = []
                     selectedItemIDs = []
                     contentState = .failed(.browsing(error))
                 }
             }
             if let oldLease { await oldLease.release() }
-        } catch is CancellationError {
-            if let replacementLease { await replacementLease.release() }
         } catch {
             if let replacementLease { await replacementLease.release() }
-            if let snapshot,
-               let mountError = error as? SnapshotMountManagerError,
-               case .snapshotDoesNotContainSubpath = mountError {
-                finishUnavailableSnapshot(snapshot, error: mountError, generation: generation)
-            } else {
-                finishVersionFailure(error, generation: generation)
-            }
+            throw error
         }
-    }
-
-    private func finishUnavailableSnapshot(
-        _ snapshot: SnapshotDescriptor,
-        error: SnapshotMountManagerError,
-        generation: Int
-    ) {
-        guard generation == versionGeneration else { return }
-        unavailableSnapshotIDs.insert(snapshot.id)
-        selectedSnapshotID = displayedSnapshot?.id
-        isChangingVersion = false
-        versionNotice = error.localizedDescription
-    }
-
-    private func finishVersionFailure(_ error: Error, generation: Int) {
-        guard generation == versionGeneration else { return }
-        selectedSnapshotID = displayedSnapshot?.id
-        isChangingVersion = false
-        presentedIssue = .snapshots(error)
     }
 
     private func prepareRecovery(items: [BrowserItem], destination: RecoveryDestinationMode) {
@@ -886,14 +877,12 @@ final class AppModel: ObservableObject {
     }
 
     private func invalidateBrowsing() {
-        versionTask?.cancel()
+        cancelVersionChange()
         catalogTask?.cancel()
         browseTask?.cancel()
-        versionGeneration += 1
         catalogGeneration += 1
         browseGeneration += 1
         isLoadingDirectory = false
-        isChangingVersion = false
     }
 
     private func updateVisibleItems() {

@@ -15,6 +15,7 @@ struct SnapshotBrowserView: View {
 
             ZStack {
                 TimeMachineBackdrop()
+                    .ignoresSafeArea()
 
                 snapshotTunnel(layout: layout, travel: reduceMotion ? 0 : deckTravel)
 
@@ -51,7 +52,6 @@ struct SnapshotBrowserView: View {
             .clipped()
             .contentShape(Rectangle())
         }
-        .ignoresSafeArea()
         .background(Color.black)
         .onChange(of: model.selectedSnapshotID) { _, targetID in
             updateDeckTravel(to: targetID)
@@ -132,7 +132,7 @@ struct SnapshotBrowserView: View {
 
     private var finderWindow: some View {
         VStack(spacing: 0) {
-            FinderToolbar(model: model)
+            FinderToolbar(model: model, onRequestExit: onRequestExit)
             Divider()
 
             GeometryReader { geometry in
@@ -159,6 +159,49 @@ struct SnapshotBrowserView: View {
     @ViewBuilder
     private var browserContent: some View {
         VStack(spacing: 0) {
+            if case .failed(let issue) = model.catalogState {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Label(issue.title, systemImage: "exclamationmark.triangle")
+                            .font(.callout.weight(.semibold))
+                        Spacer(minLength: 8)
+                        Button("Retry Previous Versions") { model.reloadSnapshots() }
+                            .accessibilityIdentifier("versions.retry")
+                    }
+                    Text(issue.message)
+                    if let suggestion = issue.recoverySuggestion {
+                        Text(suggestion)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.callout)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.orange.opacity(0.11))
+            }
+
+            if model.isChangingVersion {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Opening \(model.requestedVersionTitle)…")
+                            .fontWeight(.medium)
+                        Text("Currently showing \(model.versionTitle).")
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Button("Cancel Opening") { model.cancelVersionChange() }
+                        .accessibilityIdentifier("versions.cancel-opening")
+                }
+                .font(.callout)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.accentColor.opacity(0.08))
+            }
+
             if let notice = model.versionNotice {
                 HStack(spacing: 9) {
                     Image(systemName: "folder.badge.questionmark")
@@ -274,8 +317,6 @@ struct SnapshotBrowserView: View {
                     }
                 }
                 .contentShape(Rectangle())
-                .onTapGesture(count: 2) { model.open(item) }
-                .contextMenu { itemContextMenu(item) }
                 .accessibilityElement(children: .combine)
                 .accessibilityHint(item.isDirectory ? "Double-click to open" : "Use Show in Finder to access this file")
                 .accessibilityIdentifier("browser.item.\(item.relativePath)")
@@ -304,7 +345,18 @@ struct SnapshotBrowserView: View {
             }
             .width(min: 60, ideal: 80, max: 110)
         }
+        .contextMenu(forSelectionType: BrowserItem.ID.self) { ids in
+            if let item = model.items.first(where: { ids.contains($0.id) }) {
+                itemContextMenu(item)
+            }
+        } primaryAction: { ids in
+            if ids.count == 1, let item = model.items.first(where: { ids.contains($0.id) }) {
+                model.open(item)
+            }
+        }
         .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .id(model.location)
+        .id(model.displayedSnapshot?.id)
         .accessibilityLabel("Files in \(model.location.displayName)")
     }
 
@@ -382,11 +434,17 @@ private struct TimeMachineStageLayout {
 
 private struct FinderToolbar: View {
     @ObservedObject var model: AppModel
+    let onRequestExit: () -> Void
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         HStack(spacing: 10) {
-            TrafficLights()
+            Button("Close History", systemImage: "xmark.circle") { onRequestExit() }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .disabled(model.recoveryActivity.isBusy)
+                .help("Return to shares")
+                .accessibilityIdentifier("browser.close-history")
                 .padding(.trailing, 3)
 
             HStack(spacing: 2) {
@@ -478,24 +536,25 @@ private struct FinderSidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("FAVORITES")
+            Text("SHARE")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.tertiary)
                 .padding(.horizontal, 12)
                 .padding(.top, 13)
                 .padding(.bottom, 6)
 
-            sidebarRow(model.currentShare?.name ?? "Share", icon: "externaldrive.fill", selected: true)
-
-            if model.location != .root {
-                sidebarRow(model.location.displayName, icon: "folder.fill", selected: false)
+            Button {
+                model.navigate(to: .root)
+            } label: {
+                sidebarRow(
+                    model.currentShare?.name ?? "Share",
+                    icon: "externaldrive.fill",
+                    selected: model.location == .root
+                )
             }
-
-            Divider()
-                .padding(.vertical, 9)
-
-            sidebarRow("Documents", icon: "doc.fill", selected: false)
-            sidebarRow("Downloads", icon: "arrow.down.circle.fill", selected: false)
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open share root")
+            .accessibilityIdentifier("browser.share-root")
 
             Spacer()
 
@@ -530,6 +589,7 @@ private struct FinderSidebar: View {
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
             .padding(.horizontal, 6)
+            .contentShape(Rectangle())
     }
 }
 
@@ -679,6 +739,55 @@ private struct TimeMachineSceneHeader: View {
             }
             .menuStyle(.borderlessButton)
 
+            Menu {
+                Button {
+                    model.selectSnapshot(id: nil)
+                } label: {
+                    if model.selectedSnapshotID == nil {
+                        Label("Present", systemImage: "checkmark")
+                    } else {
+                        Text("Present")
+                    }
+                }
+                Divider()
+                if model.catalogState == .loading {
+                    Text("Finding previous versions…")
+                } else if case .failed = model.catalogState {
+                    Text("Previous versions unavailable")
+                } else if model.snapshots.isEmpty {
+                    Text("No previous versions returned by this share")
+                }
+                ForEach(model.snapshots) { snapshot in
+                    let unavailable = model.unavailableSnapshotIDs.contains(snapshot.id)
+                    Button {
+                        model.selectSnapshot(id: snapshot.id)
+                    } label: {
+                        let title = snapshot.date.formatted(
+                            .dateTime.year().month(.abbreviated).day().hour().minute().second().timeZone()
+                        ) + (unavailable ? " — Unavailable for this folder" : "")
+                        if snapshot.id == model.selectedSnapshotID {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                    .disabled(unavailable)
+                    .accessibilityIdentifier("versions.snapshot.\(snapshot.id)")
+                }
+            } label: {
+                Label(
+                    model.catalogState == .loading
+                        ? "Finding Versions…"
+                        : "Versions (\(model.snapshots.count.formatted()))",
+                    systemImage: "clock.arrow.circlepath"
+                )
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white)
+            }
+            .menuStyle(.borderlessButton)
+            .accessibilityLabel("Choose Previous Version")
+            .accessibilityIdentifier("versions.picker")
+
             Button("Refresh Versions", systemImage: "arrow.clockwise") {
                 model.reloadSnapshots()
             }
@@ -738,7 +847,7 @@ private struct StageActionBar: View {
                     ProgressView()
                         .controlSize(.mini)
                         .tint(.white)
-                    Text("Traveling to \(model.requestedVersionTitle)…")
+                    Text("Opening \(model.requestedVersionTitle)…")
                         .lineLimit(1)
                 }
                 .font(.caption.weight(.medium))
