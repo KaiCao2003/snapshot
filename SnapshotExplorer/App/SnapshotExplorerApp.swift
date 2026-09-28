@@ -8,17 +8,21 @@ struct SnapshotExplorerApp: App {
 
     init() {
         let runner: any SMBCommandRunning
+        let catalog: SnapshotCatalog
         #if DEBUG
-        runner = ProcessInfo.processInfo.arguments.contains("--ui-testing")
-            ? UITestSMBCommandRunner() : POSIXCommandRunner()
+        let isUITesting = ProcessInfo.processInfo.arguments.contains("--ui-testing")
+        runner = isUITesting ? UITestSMBCommandRunner() : POSIXCommandRunner()
+        catalog = isUITesting ? SnapshotCatalog(commandRunner: runner) : SnapshotCatalog()
         #else
         runner = POSIXCommandRunner()
+        catalog = SnapshotCatalog()
         #endif
         let model = AppModel(
             resolver: LiveSMBMountResolver(commandRunner: runner),
-            catalog: SnapshotCatalog(commandRunner: runner),
+            catalog: catalog,
             mountManager: SnapshotMountManager(commandRunner: runner),
-            recoveryEngine: RecoveryEngine()
+            recoveryEngine: RecoveryEngine(),
+            enableSnapshotPrefetch: !ProcessInfo.processInfo.arguments.contains("--ui-testing")
         )
         _model = StateObject(wrappedValue: model)
     }

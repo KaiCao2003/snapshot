@@ -80,7 +80,6 @@ struct SnapshotTimelineView: View {
                 let y = yPosition(forSnapshotAt: index, size: canvasSize)
                 let isDisplayed = effectiveSnapshotID == snapshot.id
                 let isPending = model.isChangingVersion && model.selectedSnapshotID == snapshot.id
-                let isUnavailable = model.unavailableSnapshotIDs.contains(snapshot.id)
                 let isMajor = index.isMultiple(of: majorStride) || index == count - 1
                 let length: CGFloat = isDisplayed ? 40 : isPending ? 31 : isMajor ? 23 : 10
                 let lineWidth: CGFloat = isDisplayed ? 2.5 : isPending ? 2 : 1
@@ -94,8 +93,6 @@ struct SnapshotTimelineView: View {
                     color = .red
                 } else if isPending {
                     color = .white.opacity(0.66)
-                } else if isUnavailable {
-                    color = .white.opacity(0.13)
                 } else {
                     color = .white.opacity(isMajor ? 0.72 : 0.42)
                 }

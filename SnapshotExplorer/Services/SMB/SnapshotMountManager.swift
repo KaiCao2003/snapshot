@@ -764,85 +764,28 @@ public actor SnapshotMountManager {
             throw SnapshotMountManagerError.unsafeMountDirectory
         }
 
-        // OneFS reports shadow copies for the entire SMB share. Probe the share
-        // root first so a timestamp belonging to a sibling folder is rejected
-        // quickly instead of letting mount_smbfs stall on a nonexistent
-        // submount. This private probe is never leased to UI code.
-        let shareRootSource: SMBMountSource
-        do {
-            shareRootSource = try SMBMountSource(validating: liveMount.source.shareRootRawValue)
-        } catch {
-            throw SnapshotMountManagerError.mountFailed(error.localizedDescription)
-        }
-        let probeFailures = try await invokeSnapshotMount(
+        // The catalog queries the selected share-relative folder. Mount that
+        // exact source once; no share-wide probe/remount is needed.
+        let failures = try await invokeSnapshotMount(
             snapshot: snapshot,
-            sourceRawValue: shareRootSource.rawValue,
+            sourceRawValue: liveMount.source.rawValue,
             liveMount: liveMount,
             at: mountPoint,
             commandRunner: commandRunner,
             exactMountExists: { isExactMountPoint($0, inspectFileSystem: inspectFileSystem) },
             inspectFileSystem: inspectFileSystem
         )
-        var mountedInformation = try await verifiedMountInformation(
+        try Task.checkCancellation()
+        let mountedInformation = try await verifiedMountInformation(
             at: mountPoint,
             snapshot: snapshot,
-            expectedSource: shareRootSource,
-            invocationFailures: probeFailures,
+            expectedSource: liveMount.source,
+            invocationFailures: failures,
             commandRunner: commandRunner,
             inspectFileSystem: inspectFileSystem
         )
 
-        do {
-            _ = try scopedBrowsingRoot(
-                within: mountPoint,
-                source: liveMount.source,
-                snapshot: snapshot
-            )
-        } catch {
-            switch await unmount(mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem) {
-            case .unmounted:
-                throw error
-            case let .failed(message):
-                throw SnapshotMountManagerError.couldNotEjectCachedMount(
-                    "The snapshot did not contain the selected folder, and its temporary volume could not be ejected. \(message)"
-                )
-            }
-        }
-
-        // A root source needs no narrower remount. For a Finder submount,
-        // replace the probe with the exact validated source so Finder and every
-        // lease are physically unable to navigate into sibling share folders.
-        if !liveMount.source.subpathComponents.isEmpty {
-            switch await unmount(mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem) {
-            case .unmounted:
-                break
-            case let .failed(message):
-                throw SnapshotMountManagerError.couldNotEjectCachedMount(
-                    "The temporary share-root probe could not be ejected. \(message)"
-                )
-            }
-            guard SMBSystemInspection.isOwnedDirectory(mountPoint, requireEmpty: true) else {
-                throw SnapshotMountManagerError.unsafeMountDirectory
-            }
-
-            let exactFailures = try await invokeSnapshotMount(
-                snapshot: snapshot,
-                sourceRawValue: liveMount.source.rawValue,
-                liveMount: liveMount,
-                at: mountPoint,
-                commandRunner: commandRunner,
-                exactMountExists: { isExactMountPoint($0, inspectFileSystem: inspectFileSystem) },
-                inspectFileSystem: inspectFileSystem
-            )
-            mountedInformation = try await verifiedMountInformation(
-                at: mountPoint,
-                snapshot: snapshot,
-                expectedSource: liveMount.source,
-                invocationFailures: exactFailures,
-                commandRunner: commandRunner,
-                inspectFileSystem: inspectFileSystem
-            )
-        }
+        try Task.checkCancellation()
 
         return MountedSnapshot(
             rootURL: mountPoint,
@@ -987,41 +930,6 @@ public actor SnapshotMountManager {
             )
         }
         return information
-    }
-
-    /// Converts a share-wide shadow-copy mount back into the exact folder the
-    /// user selected in Finder. Every component is inspected without following
-    /// symbolic links, so the browser can never escape to a sibling share path.
-    private static func scopedBrowsingRoot(
-        within mountedShareRoot: URL,
-        source: SMBMountSource,
-        snapshot: SnapshotDescriptor
-    ) throws -> URL {
-        var candidate = mountedShareRoot.standardizedFileURL
-        for component in source.subpathComponents {
-            candidate.appendPathComponent(component, isDirectory: true)
-            guard SMBSystemInspection.isContained(candidate, by: mountedShareRoot) else {
-                throw SnapshotMountManagerError.unsafeSnapshotSubpath
-            }
-
-            var information = stat()
-            let status = candidate.path.withCString { Darwin.lstat($0, &information) }
-            guard status == 0 else {
-                if errno == ENOENT || errno == ENOTDIR {
-                    throw SnapshotMountManagerError.snapshotDoesNotContainSubpath(
-                        snapshot.token,
-                        source.subpathComponents.joined(separator: "/")
-                    )
-                }
-                throw SnapshotMountManagerError.snapshotSubpathUnavailable(
-                    String(cString: strerror(errno))
-                )
-            }
-            guard (information.st_mode & S_IFMT) == S_IFDIR else {
-                throw SnapshotMountManagerError.unsafeSnapshotSubpath
-            }
-        }
-        return candidate
     }
 
     /// Returns a diagnostic on failure and `nil` only for a verified SMB,
@@ -1224,9 +1132,6 @@ public enum SnapshotMountManagerError: Error, Equatable, LocalizedError, Sendabl
     case couldNotEjectCachedMount(String)
     case cannotCreateMountDirectory(String)
     case unsafeMountDirectory
-    case unsafeSnapshotSubpath
-    case snapshotDoesNotContainSubpath(String, String)
-    case snapshotSubpathUnavailable(String)
     case mountFailed(String)
     case mountVerificationFailed(String)
 
@@ -1246,12 +1151,6 @@ public enum SnapshotMountManagerError: Error, Equatable, LocalizedError, Sendabl
         case let .couldNotEjectCachedMount(detail): "A cached snapshot could not be ejected. \(detail)"
         case let .cannotCreateMountDirectory(detail): "A private snapshot mount directory could not be created. \(detail)"
         case .unsafeMountDirectory: "The private snapshot mount directory failed its safety checks."
-        case .unsafeSnapshotSubpath:
-            "The historical folder path failed its containment checks."
-        case let .snapshotDoesNotContainSubpath(_, subpath):
-            "This version does not include \(subpath.split(separator: "/").last.map(String.init) ?? "the selected folder"). It belongs to another folder on this OneFS share."
-        case let .snapshotSubpathUnavailable(detail):
-            "The historical folder could not be inspected safely. \(detail)"
         case let .mountFailed(detail):
             "The snapshot could not be mounted. \(detail)"
         case let .mountVerificationFailed(detail): "The historical volume failed read-only verification. \(detail)"

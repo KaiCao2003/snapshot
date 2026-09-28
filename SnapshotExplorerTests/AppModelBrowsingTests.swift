@@ -110,7 +110,7 @@ struct AppModelBrowsingTests {
         AppModel(resolver: LiveSMBMountResolver(commandRunner: runner),
                  catalog: SnapshotCatalog(commandRunner: runner),
                  mountManager: SnapshotMountManager(commandRunner: runner, mountRoot: root.appendingPathComponent(".mounts")),
-                 recoveryEngine: RecoveryEngine())
+                 recoveryEngine: RecoveryEngine(), enableSnapshotPrefetch: false)
     }
 
     private func share(at root: URL) throws -> LiveSMBMount {

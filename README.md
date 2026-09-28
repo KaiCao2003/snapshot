@@ -4,9 +4,9 @@ Snapshot Explorer is a native macOS browser and recovery tool for SMB servers th
 
 The app does not require OneFS administrator access, collect SMB passwords, create snapshots, or modify snapshot contents. Users first connect to the live share in Finder, then choose that mounted share in Snapshot Explorer.
 
-OneFS can return shadow-copy times for the entire SMB share even when Finder is connected to a deeper folder. Snapshot Explorer privately probes the validated share root, rejects versions that do not contain the selected folder, then remounts the usable version at the exact original subpath for browsing. An unrelated share-wide version is marked unavailable in the timeline instead of being reported as an authentication failure.
+Snapshot Explorer queries previous versions for the full share-relative folder using the existing SMB session. This avoids Apple's `smbutil snapshot` submount behavior, which can return unrelated share-wide dates. Listing dates requires no new mount; opening a version mounts only the exact selected folder, read-only.
 
-Use **Versions** to choose an exact date and time, or the timeline arrows to move between versions. All three controls use the same switching flow and continue past versions that do not contain the selected share folder. **Cancel Opening** stops a pending switch while keeping the current directory available. Snapshot discovery failures appear above the file list with a retry action.
+Use **Versions** to choose a date and time, or the right-side arrows: **up means older**, **down means newer**, matching the timeline. The next older version mounts in the background while you browse. Folder navigation and search remain available during a switch, and **Cancel Opening** keeps the currently displayed version. Snapshot discovery failures appear above the file list with a retry action.
 
 ## Requirements
 
@@ -15,12 +15,15 @@ Use **Versions** to choose an exact date and time, or the timeline arrows to mov
 - An already-mounted SMB share whose server supports SMB shadow copies
 - Cached Kerberos/SMB credentials capable of opening a second, read-only session
 
-The current implementation intentionally uses the macOS-supported command-line surface:
+The implementation uses macOS SMB facilities:
 
-- `/usr/bin/smbutil snapshot … -f JSON` for discovery
+- `SMBListSnapshots` from the system SMBClient framework for folder-scoped discovery using Finder's existing connection
+- `/usr/bin/smbutil snapshot … -f JSON` as a fallback for share-root mounts if the framework entry points are unavailable
 - `/sbin/mount -t smbfs -o snapshot=@GMT-…` for a read-only historical mount
 
-It does not link private SMB frameworks or use the OneFS management API.
+The SMBClient entry points are private system APIs loaded at runtime. If unavailable, subfolder discovery reports an error rather than showing unrelated share-wide versions.
+
+It does not collect SMB credentials or use the OneFS management API.
 
 ## Build and test
 
@@ -69,7 +72,7 @@ The app never accepts passwords. If a historical mount cannot authenticate, reco
 ## Safety model
 
 - Historical volumes are verified as SMB snapshot mounts and read-only before being shown.
-- A private share-root probe checks every subpath component without following symbolic links; browsing uses a separate exact-subpath mount.
+- Historical browsing uses an exact-subpath mount; its SMB source, snapshot token, and read-only status are verified before use.
 - All restore conflicts require an explicit Keep Both, Replace, or Skip decision.
 - Directories are never merged or replaced recursively.
 - Recovery stages and verifies copies before committing them to their destination.

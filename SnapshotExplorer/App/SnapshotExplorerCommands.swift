@@ -24,11 +24,11 @@ struct SnapshotExplorerCommands: Commands {
                 .disabled(!model.canGoForward)
             Divider()
             Button("Newer Version") { model.stepSnapshot(older: false) }
-                .keyboardShortcut(.upArrow, modifiers: [.command, .option])
-                .disabled(model.currentShare == nil)
-            Button("Older Version") { model.stepSnapshot(older: true) }
                 .keyboardShortcut(.downArrow, modifiers: [.command, .option])
-                .disabled(model.currentShare == nil)
+                .disabled(!model.canStepSnapshot(older: false))
+            Button("Older Version") { model.stepSnapshot(older: true) }
+                .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                .disabled(!model.canStepSnapshot(older: true))
             Button("Present") { model.selectSnapshot(id: nil) }
                 .keyboardShortcut("0", modifiers: [.command, .option])
                 .disabled(model.currentShare == nil)

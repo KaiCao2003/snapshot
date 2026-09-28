@@ -19,14 +19,11 @@ struct SnapshotBrowserView: View {
 
                 snapshotTunnel(layout: layout, travel: reduceMotion ? 0 : deckTravel)
 
+                // Keep the native table and its hit targets fixed while the
+                // decorative windows behind it animate through history.
                 finderWindow
                     .frame(width: layout.windowWidth, height: layout.windowHeight)
-                    .scaleEffect(reduceMotion ? 1 : 1 + deckTravel * 0.028)
-                    .offset(y: reduceMotion ? 0 : deckTravel * 24)
-                    .opacity(model.isChangingVersion ? 0.82 : 1)
                     .position(x: layout.windowCenterX, y: layout.windowCenterY)
-                    .animation(stageAnimation, value: deckTravel)
-                    .animation(.easeOut(duration: 0.16), value: model.isChangingVersion)
                     .zIndex(20)
 
                 VersionArrowControls(model: model)
@@ -200,26 +197,6 @@ struct SnapshotBrowserView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .background(Color.accentColor.opacity(0.08))
-            }
-
-            if let notice = model.versionNotice {
-                HStack(spacing: 9) {
-                    Image(systemName: "folder.badge.questionmark")
-                    Text(notice)
-                        .lineLimit(2)
-                    Spacer(minLength: 8)
-                    Button("Dismiss", systemImage: "xmark") {
-                        model.dismissVersionNotice()
-                    }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                }
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color.orange.opacity(0.11))
             }
 
             if let message = model.missingLocationMessage {
@@ -677,14 +654,18 @@ private struct VersionArrowControls: View {
 
     var body: some View {
         VStack(spacing: 7) {
-            Button("Newer Version", systemImage: "chevron.up") {
-                model.stepSnapshot(older: false)
-            }
-            .accessibilityIdentifier("timeline.newer")
-            Button("Older Version", systemImage: "chevron.down") {
+            Button("Older Version", systemImage: "chevron.up") {
                 model.stepSnapshot(older: true)
             }
             .accessibilityIdentifier("timeline.older")
+            .help("Older Version")
+            .disabled(!model.canStepSnapshot(older: true))
+            Button("Newer Version", systemImage: "chevron.down") {
+                model.stepSnapshot(older: false)
+            }
+            .accessibilityIdentifier("timeline.newer")
+            .help("Newer Version")
+            .disabled(!model.canStepSnapshot(older: false))
         }
         .labelStyle(.iconOnly)
         .buttonStyle(TimeArrowButtonStyle(isOpaque: reduceTransparency))
@@ -700,6 +681,7 @@ private struct TimeArrowButtonStyle: ButtonStyle {
             .font(.system(size: 13, weight: .bold))
             .foregroundStyle(.white)
             .frame(width: 31, height: 31)
+            .contentShape(Rectangle())
             .background(
                 isOpaque ? AnyShapeStyle(Color(white: 0.16)) : AnyShapeStyle(.ultraThinMaterial),
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -758,20 +740,18 @@ private struct TimeMachineSceneHeader: View {
                     Text("No previous versions returned by this share")
                 }
                 ForEach(model.snapshots) { snapshot in
-                    let unavailable = model.unavailableSnapshotIDs.contains(snapshot.id)
                     Button {
                         model.selectSnapshot(id: snapshot.id)
                     } label: {
                         let title = snapshot.date.formatted(
                             .dateTime.year().month(.abbreviated).day().hour().minute().second().timeZone()
-                        ) + (unavailable ? " — Unavailable for this folder" : "")
+                        )
                         if snapshot.id == model.selectedSnapshotID {
                             Label(title, systemImage: "checkmark")
                         } else {
                             Text(title)
                         }
                     }
-                    .disabled(unavailable)
                     .accessibilityIdentifier("versions.snapshot.\(snapshot.id)")
                 }
             } label: {
