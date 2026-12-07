@@ -146,7 +146,10 @@ public struct POSIXCommandRunner: SMBCommandRunning, Sendable {
         }
         defer { posix_spawnattr_destroy(&attributes) }
         let attributeResult = posix_spawnattr_setpgroup(&attributes, 0)
-        let flagResult = posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP))
+        // Inherit only the three streams installed by the file actions above.
+        // Another concurrent SMB command's pipe writer would otherwise delay EOF.
+        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        let flagResult = posix_spawnattr_setflags(&attributes, flags)
         guard attributeResult == 0, flagResult == 0 else {
             stdoutPipe.forEach { close($0) }
             stderrPipe.forEach { close($0) }

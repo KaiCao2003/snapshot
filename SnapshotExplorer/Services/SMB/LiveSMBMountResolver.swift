@@ -27,11 +27,7 @@ public actor LiveSMBMountResolver {
 
         let result: SMBCommandResult
         do {
-            result = try await commandRunner.run(
-                .smbutil,
-                arguments: ["statshares", "-m", mountStat.mountPoint.path, "-f", "JSON"],
-                timeout: 20
-            )
+            result = try await SMBSystemInspection.shareStatus(at: mountStat.mountPoint, using: commandRunner)
         } catch {
             throw LiveSMBMountResolverError.statusUnavailable(error.localizedDescription)
         }

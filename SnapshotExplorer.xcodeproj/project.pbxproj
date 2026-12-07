@@ -304,6 +304,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Snapshot Explorer";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "Snapshot Explorer reads the selected network share and its previous versions to show their files.";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 Snapshot Explorer contributors.";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				MARKETING_VERSION = 1.1.2;
@@ -332,6 +333,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = "Snapshot Explorer";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSNetworkVolumesUsageDescription = "Snapshot Explorer reads the selected network share and its previous versions to show their files.";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "Copyright © 2026 Snapshot Explorer contributors.";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				MARKETING_VERSION = 1.1.2;

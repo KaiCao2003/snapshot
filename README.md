@@ -10,6 +10,8 @@ Snapshot Explorer opens full screen. **Control–Command–F** toggles full scre
 
 The next older version mounts in the background while you browse. Selecting a date moves its window to the front immediately. Its files load in place while you can keep stepping in either direction. **Cancel Opening** returns to the last loaded version. Snapshot discovery failures appear above the file list with a retry action.
 
+On first access, macOS may ask Snapshot Explorer for permission to read files on network volumes. The app waits for that decision before starting the timed SMB status check.
+
 ## Requirements
 
 - macOS 14 or later

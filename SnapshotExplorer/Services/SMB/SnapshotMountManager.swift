@@ -47,7 +47,7 @@ public actor SnapshotMountManager {
         let browsingRootURL: URL
         let snapshot: SnapshotDescriptor
         let liveMount: LiveSMBMount
-        let mountedFileSystemID: SMBFileSystemID
+        let verifiedMount: SMBMountStat
         let registryID: UUID
     }
 
@@ -55,6 +55,17 @@ public actor SnapshotMountManager {
         let id: UUID
         let entry: CacheEntry
         let task: Task<EjectionOutcome, Never>
+    }
+
+    private enum VerificationFailure {
+        case identityMismatch(String)
+        case unavailable(String)
+
+        var message: String {
+            switch self {
+            case .identityMismatch(let reason), .unavailable(let reason): reason
+            }
+        }
     }
 
     private enum EjectionOutcome: Sendable {
@@ -144,15 +155,14 @@ public actor SnapshotMountManager {
 
             if isExactMountPoint(candidate) {
                 inspectedMountPaths.insert(candidate.path)
-                let verification = await Self.verifyMountedSnapshot(
+                if let verification = await Self.verifyMountedSnapshot(
                     at: candidate,
                     expectedToken: record.snapshotToken,
                     commandRunner: commandRunner,
                     inspectFileSystem: inspectFileSystem
-                )
-                guard verification == nil else {
+                ) {
                     registerRetainedMount(at: candidate)
-                    issues.append(.init(path: candidate.path, message: verification!))
+                    issues.append(.init(path: candidate.path, message: verification.message))
                     continue
                 }
                 let outcome = await Self.unmount(candidate, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem)
@@ -208,7 +218,7 @@ public actor SnapshotMountManager {
                     inspectFileSystem: inspectFileSystem
                 ) {
                     registerRetainedMount(at: mounted.mountPoint)
-                    issues.append(.init(path: mounted.mountPoint.path, message: verification))
+                    issues.append(.init(path: mounted.mountPoint.path, message: verification.message))
                     continue
                 }
                 switch await Self.unmount(mounted.mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem) {
@@ -279,17 +289,23 @@ public actor SnapshotMountManager {
                     )
                 }
                 if let verification {
-                    expirationTasks.removeValue(forKey: key)?.cancel()
-                    entries.removeValue(forKey: key)
-                    if !isExactMountPoint(entry.rootURL) {
+                    if Self.mountIsKnownAbsent(at: entry.rootURL, inspectFileSystem: inspectFileSystem) {
+                        entries.removeValue(forKey: key)
                         registry.removeValue(forKey: entry.registryID)
                         _ = Self.removeEmptyOwnedDirectory(entry.rootURL)
                         try persistRegistry()
                         await lease.release()
                         return try await self.lease(snapshot: snapshot, on: liveMount)
                     }
-                    registerRetainedMount(at: entry.rootURL)
-                    throw SnapshotMountManagerError.cachedMountChanged(verification)
+                    switch verification {
+                    case .unavailable(let reason):
+                        // Keep the cached mount for a new full verification on the next request.
+                        throw SnapshotMountManagerError.mountVerificationFailed(reason)
+                    case .identityMismatch(let reason):
+                        entries.removeValue(forKey: key)
+                        registerRetainedMount(at: entry.rootURL)
+                        throw SnapshotMountManagerError.cachedMountChanged(reason)
+                    }
                 }
                 return lease
             } catch {
@@ -304,8 +320,7 @@ public actor SnapshotMountManager {
                 try Task.checkCancellation()
                 return try await lease(snapshot: snapshot, on: liveMount)
             }
-            try await waitForMount(key: key, operation: operation)
-            return try await lease(snapshot: snapshot, on: liveMount)
+            return try await leaseFromMount(key: key, operation: operation)
         }
 
         try await makeCacheRoom()
@@ -328,16 +343,16 @@ public actor SnapshotMountManager {
         }
         let operation = MountOperation(id: UUID(), record: record, task: task, waiterIDs: [])
         mountOperations[key] = operation
-        try await waitForMount(key: key, operation: operation)
-        return try await lease(snapshot: snapshot, on: liveMount)
+        return try await leaseFromMount(key: key, operation: operation)
     }
 
-    private func waitForMount(key: CacheKey, operation: MountOperation) async throws {
+    private func leaseFromMount(key: CacheKey, operation: MountOperation) async throws -> SnapshotLease {
         let waiterID = UUID()
         mountOperations[key]?.waiterIDs.insert(waiterID)
-        try await withTaskCancellationHandler {
+        return try await withTaskCancellationHandler {
+            let mounted: MountedSnapshot
             do {
-                let mounted = try await operation.task.value
+                mounted = try await operation.task.value
                 try finishMountOperation(key: key, operation: operation, result: mounted)
             } catch {
                 try finishFailedMountOperation(key: key, operation: operation)
@@ -346,6 +361,17 @@ public actor SnapshotMountManager {
                 throw SnapshotMountManagerError.mountFailed(error.localizedDescription)
             }
             try Task.checkCancellation()
+            try validate(liveMount: mounted.liveMount)
+            // All waiters share the token verification from this mount operation.
+            // Use it only while the registry and kernel still identify that very mount.
+            guard var entry = entries[key], entry.registryID == mounted.registryID,
+                  let current = try? inspectFileSystem(mounted.rootURL),
+                  current.mountPoint == mounted.rootURL, current.fileSystemType == "smbfs", current.isReadOnly,
+                  current.fileSystemID == mounted.verifiedMount.fileSystemID,
+                  current.mountedFrom == mounted.verifiedMount.mountedFrom else {
+                return try await lease(snapshot: mounted.snapshot, on: mounted.liveMount)
+            }
+            return makeLease(for: key, entry: &entry)
         } onCancel: {
             Task { await self.cancelMountWaiter(key: key, operationID: operation.id, waiterID: waiterID) }
         }
@@ -542,7 +568,7 @@ public actor SnapshotMountManager {
             browsingRootURL: result.browsingRootURL,
             snapshot: result.snapshot,
             liveMount: result.liveMount,
-            mountedFileSystemID: result.mountedFileSystemID,
+            mountedFileSystemID: result.verifiedMount.fileSystemID,
             leaseIDs: [],
             lastAccess: Date()
         )
@@ -623,6 +649,16 @@ public actor SnapshotMountManager {
     private static func isExactMountPoint(_ url: URL, inspectFileSystem: FileSystemInspector) -> Bool {
         guard let information = try? inspectFileSystem(url) else { return false }
         return information.mountPoint.standardizedFileURL == url.standardizedFileURL
+    }
+
+    private static func mountIsKnownAbsent(at url: URL, inspectFileSystem: FileSystemInspector) -> Bool {
+        do {
+            return try inspectFileSystem(url).mountPoint.standardizedFileURL != url.standardizedFileURL
+        } catch SMBSystemInspectionError.statFailed(_, ENOENT) {
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func validate(liveMount: LiveSMBMount) throws {
@@ -792,7 +828,7 @@ public actor SnapshotMountManager {
             browsingRootURL: mountPoint,
             snapshot: snapshot,
             liveMount: liveMount,
-            mountedFileSystemID: mountedInformation.fileSystemID,
+            verifiedMount: mountedInformation,
             registryID: registryID
         )
     }
@@ -906,30 +942,30 @@ public actor SnapshotMountManager {
         commandRunner: any SMBCommandRunning,
         inspectFileSystem: @escaping FileSystemInspector
     ) async throws -> SMBMountStat {
+        guard let original = try? inspectFileSystem(mountPoint),
+              original.mountPoint == mountPoint.standardizedFileURL else {
+            throw SnapshotMountManagerError.mountVerificationFailed(
+                invocationFailures.last ?? "The historical volume was not mounted."
+            )
+        }
         if let verificationError = await verifyMountedSnapshot(
             at: mountPoint,
             expectedToken: snapshot.token,
-            expectedFileSystemID: nil,
+            expectedFileSystemID: original.fileSystemID,
             expectedSource: expectedSource,
             commandRunner: commandRunner,
             inspectFileSystem: inspectFileSystem
         ) {
-            var detail = invocationFailures.last.map { "\($0) \(verificationError)" } ?? verificationError
-            if isExactMountPoint(mountPoint, inspectFileSystem: inspectFileSystem),
+            var detail = invocationFailures.last.map { "\($0) \(verificationError.message)" } ?? verificationError.message
+            if let current = try? inspectFileSystem(mountPoint), current.mountPoint == original.mountPoint,
+               current.fileSystemID == original.fileSystemID,
                case let .failed(message) = await unmount(mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem) {
                 detail += " The unverified volume was retained because it could not be ejected normally: \(message)"
             }
             throw SnapshotMountManagerError.mountVerificationFailed(detail)
         }
 
-        guard let information = try? inspectFileSystem(mountPoint),
-              information.mountPoint == mountPoint.standardizedFileURL else {
-            _ = await unmount(mountPoint, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem)
-            throw SnapshotMountManagerError.mountVerificationFailed(
-                "The historical volume identity changed during verification."
-            )
-        }
-        return information
+        return original
     }
 
     /// Returns a diagnostic on failure and `nil` only for a verified SMB,
@@ -941,39 +977,32 @@ public actor SnapshotMountManager {
         expectedSource: SMBMountSource? = nil,
         commandRunner: any SMBCommandRunning,
         inspectFileSystem: @escaping FileSystemInspector
-    ) async -> String? {
-        guard let information = try? inspectFileSystem(mountPoint),
-              information.mountPoint == mountPoint.standardizedFileURL,
-              information.fileSystemType == "smbfs" else {
-            return "The expected SMB snapshot volume is not mounted."
-        }
-        guard information.isReadOnly else { return "The mounted volume is not read-only." }
-        if let expectedFileSystemID, information.fileSystemID != expectedFileSystemID {
-            return "The snapshot volume identity changed while it was cached."
-        }
-        if let expectedSource {
-            guard let actualSource = try? SMBMountSource(validating: information.mountedFrom),
-                  actualSource.user == expectedSource.user,
-                  actualSource.server.caseInsensitiveCompare(expectedSource.server) == .orderedSame,
-                  actualSource.shareName.caseInsensitiveCompare(expectedSource.shareName) == .orderedSame,
-                  actualSource.subpathComponents == expectedSource.subpathComponents else {
-                return "The mounted snapshot came from a different SMB share."
-            }
-        }
-
+    ) async -> VerificationFailure? {
         do {
-            let result = try await commandRunner.run(
-                .smbutil,
-                arguments: ["statshares", "-m", mountPoint.path, "-f", "JSON"],
-                timeout: 20
-            )
+            let information = try inspectFileSystem(mountPoint)
+            guard information.mountPoint == mountPoint.standardizedFileURL, information.fileSystemType == "smbfs" else {
+                return .identityMismatch("The expected SMB snapshot volume is not mounted.")
+            }
+            guard information.isReadOnly else { return .identityMismatch("The mounted volume is not read-only.") }
+            if let expectedFileSystemID, information.fileSystemID != expectedFileSystemID {
+                return .identityMismatch("The snapshot volume identity changed while it was cached.")
+            }
+            if let expectedSource {
+                let actualSource = try SMBMountSource(validating: information.mountedFrom)
+                guard actualSource.user == expectedSource.user,
+                      actualSource.server.caseInsensitiveCompare(expectedSource.server) == .orderedSame,
+                      actualSource.shareName.caseInsensitiveCompare(expectedSource.shareName) == .orderedSame,
+                      actualSource.subpathComponents == expectedSource.subpathComponents else {
+                    return .identityMismatch("The mounted snapshot came from a different SMB share.")
+                }
+            }
+            let result = try await SMBSystemInspection.shareStatus(at: mountPoint, using: commandRunner)
             guard result.succeeded else {
-                return result.standardErrorString.smbTrimmedDiagnostic.isEmpty
-                    ? "macOS could not verify the snapshot mount."
-                    : result.standardErrorString.smbTrimmedDiagnostic
+                let diagnostic = result.standardErrorString.smbTrimmedDiagnostic
+                return .unavailable(diagnostic.isEmpty ? "macOS could not verify the snapshot mount." : diagnostic)
             }
             let status = try SMBStatSharesParser.parse(result.standardOutput)
-            guard status.isSnapshotMount else { return "The server did not report a snapshot mount." }
+            guard status.isSnapshotMount else { return .identityMismatch("The server did not report a snapshot mount.") }
             // OneFS reports VOLUME_RDONLY=false even for an @GMT mount that the
             // macOS kernel has mounted MNT_RDONLY. The kernel flag above is the
             // enforced write barrier; statshares supplies the independent
@@ -981,15 +1010,21 @@ public actor SnapshotMountManager {
             if let expectedToken {
                 guard let reportedTime = status.snapshotTime,
                       let reportedSnapshot = try? SnapshotDescriptor(validating: reportedTime) else {
-                    return "The server did not report a valid snapshot time."
+                    return .unavailable("The server did not report a valid snapshot time.")
                 }
                 guard reportedSnapshot.token == expectedToken else {
-                    return "The server mounted a different snapshot than requested."
+                    return .identityMismatch("The server mounted a different snapshot than requested.")
                 }
+            }
+            let current = try inspectFileSystem(mountPoint)
+            guard current.mountPoint == information.mountPoint, current.fileSystemID == information.fileSystemID,
+                  current.fileSystemType == "smbfs", current.isReadOnly,
+                  current.mountedFrom == information.mountedFrom else {
+                return .identityMismatch("The historical volume identity changed during verification.")
             }
             return nil
         } catch {
-            return "macOS could not verify the snapshot mount: \(error.localizedDescription)"
+            return .unavailable("macOS could not verify the snapshot mount: \(error.localizedDescription)")
         }
     }
 
@@ -1023,7 +1058,7 @@ public actor SnapshotMountManager {
         commandRunner: any SMBCommandRunning,
         inspectFileSystem: @escaping FileSystemInspector
     ) async -> EjectionOutcome {
-        guard isExactMountPoint(entry.rootURL, inspectFileSystem: inspectFileSystem) else { return .unmounted }
+        if mountIsKnownAbsent(at: entry.rootURL, inspectFileSystem: inspectFileSystem) { return .unmounted }
         if let verification = await verifyMountedSnapshot(
             at: entry.rootURL,
             expectedToken: entry.snapshot.token,
@@ -1032,7 +1067,7 @@ public actor SnapshotMountManager {
             commandRunner: commandRunner,
             inspectFileSystem: inspectFileSystem
         ) {
-            return .failed("Refused to eject a mount whose identity changed. \(verification)")
+            return .failed("The cached snapshot was left mounted. \(verification.message)")
         }
         return await unmount(entry.rootURL, commandRunner: commandRunner, inspectFileSystem: inspectFileSystem)
     }
