@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 @testable import SnapshotExplorer
@@ -64,11 +65,52 @@ struct AppModelBrowsingTests {
         await model.shutdown()
     }
 
+    @Test(arguments: [true, false])
+    func unsuccessfulVersionChangeKeepsReadingCurrentFolder(cancel: Bool) async throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let itemCount = 160
+        for index in 0..<itemCount {
+            try Data().write(to: root.appendingPathComponent("item-\(index).txt"))
+        }
+        let runner = DelayedCatalogRunner()
+        let model = makeModel(root: root, runner: runner)
+        let mount = try share(at: root)
+        model.addOrReplace(mount)
+        model.selectShare(mount.id)
+        try await eventually { await runner.requestCount == 1 }
+        let token = "@GMT-2026.09.01-12.00.00"
+        await runner.finish(0, token: token)
+        try await eventually { model.catalogState == .ready && !model.isLoadingDirectory }
+
+        var changedVersion = false
+        let publication = model.$items.dropFirst().sink { items in
+            guard !changedVersion, !items.isEmpty else { return }
+            changedVersion = true
+            model.selectSnapshot(id: token)
+            #expect(model.isLoadingDirectory)
+            if cancel {
+                model.cancelVersionChange()
+                #expect(!model.isChangingVersion)
+            }
+        }
+        defer { publication.cancel() }
+        model.refreshFolder()
+        // A local fixture is intentionally not a real SMB mount, so the
+        // uncancelled request fails while the current folder remains usable.
+        try await eventually { changedVersion && !model.isChangingVersion && !model.isLoadingDirectory }
+        #expect(model.contentState == .ready)
+        #expect(model.items.count == itemCount)
+        #expect(model.displayedSnapshot == nil && model.selectedSnapshotID == nil)
+        #expect(cancel ? model.presentedIssue == nil : model.presentedIssue != nil)
+        await model.shutdown()
+    }
+
     private func makeModel(root: URL, runner: DelayedCatalogRunner) -> AppModel {
         AppModel(resolver: LiveSMBMountResolver(commandRunner: runner),
                  catalog: SnapshotCatalog(commandRunner: runner),
-                 mountManager: SnapshotMountManager(commandRunner: runner, mountRoot: root.appendingPathComponent("mounts")),
-                 recoveryEngine: RecoveryEngine())
+                 mountManager: SnapshotMountManager(commandRunner: runner, mountRoot: root.appendingPathComponent(".mounts")),
+                 recoveryEngine: RecoveryEngine(), enableSnapshotPrefetch: false)
     }
 
     private func share(at root: URL) throws -> LiveSMBMount {

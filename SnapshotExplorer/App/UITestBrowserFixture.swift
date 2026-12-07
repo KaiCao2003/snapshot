@@ -34,6 +34,18 @@ struct UITestSMBCommandRunner: SMBCommandRunning {
         guard executable == .smbutil, arguments.first == "snapshot" else {
             throw SMBCommandRunnerError.executableUnavailable("Unavailable in UI tests")
         }
+        if ProcessInfo.processInfo.arguments.contains("--ui-testing-catalog-failure") {
+            return SMBCommandResult(
+                executable: executable, arguments: arguments, exitStatus: 1,
+                standardError: Data("Fixture snapshot discovery failed".utf8)
+            )
+        }
+        if ProcessInfo.processInfo.arguments.contains("--ui-testing-snapshot-dates") {
+            return SMBCommandResult(
+                executable: executable, arguments: arguments, exitStatus: 0,
+                standardOutput: Data(#"{"0":{"GMT":"@GMT-2026.09.28-00.00.00"},"1":{"GMT":"@GMT-2026.09.27-17.34.56"},"NumberOfSnapshots":2,"NumberOfSnapshotsReturned":2}"#.utf8)
+            )
+        }
         return SMBCommandResult(
             executable: executable, arguments: arguments, exitStatus: 0,
             standardOutput: Data(#"{"NumberOfSnapshots":0,"NumberOfSnapshotsReturned":0}"#.utf8)

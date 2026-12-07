@@ -57,10 +57,53 @@ final class SnapshotExplorerUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["1 item"].exists)
         app.typeKey("[", modifierFlags: .command)
         XCTAssertTrue(app.staticTexts["146 items"].waitForExistence(timeout: 5))
+        let returnedFolder = app.staticTexts["browser.item.Documents"].firstMatch
+        XCTAssertTrue(returnedFolder.waitForExistence(timeout: 5))
+        XCTAssertTrue(returnedFolder.isHittable, app.debugDescription)
+        returnedFolder.doubleClick()
+        XCTAssertTrue(app.staticTexts["Notes.txt"].waitForExistence(timeout: 5))
+        app.buttons["browser.share-root"].click()
+        XCTAssertTrue(app.staticTexts["146 items"].waitForExistence(timeout: 5))
 
         let screenshot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
         screenshot.name = "Snapshot Explorer Synthetic Browser"
         screenshot.lifetime = .keepAlways
         add(screenshot)
+    }
+
+    func testSnapshotDiscoveryFailureHasVisibleRecoveryAction() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--ui-testing-browser", "--ui-testing-catalog-failure"]
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["Previous Versions Unavailable"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Snapshot enumeration failed. Fixture snapshot discovery failed"].exists)
+        XCTAssertTrue(app.staticTexts["Refresh Previous Versions and try again."].exists)
+        let retry = app.buttons["versions.retry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(retry.isHittable, app.debugDescription)
+        retry.click()
+        XCTAssertTrue(app.staticTexts["Previous Versions Unavailable"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["146 items"].waitForExistence(timeout: 5))
+    }
+
+    func testPreviousVersionMenuShowsExactSnapshotDates() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--ui-testing-browser", "--ui-testing-snapshot-dates"]
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["146 items"].waitForExistence(timeout: 10))
+        let picker = app.descendants(matching: .any)["versions.picker"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        picker.click()
+        let newest = app.menuItems["versions.snapshot.@GMT-2026.09.28-00.00.00"]
+        let older = app.menuItems["versions.snapshot.@GMT-2026.09.27-17.34.56"]
+        XCTAssertTrue(newest.waitForExistence(timeout: 5))
+        XCTAssertTrue(older.exists)
+        XCTAssertTrue(newest.label.contains("2026"))
+        XCTAssertTrue(older.label.contains("56"))
+        XCTAssertNotEqual(newest.label, older.label)
+        app.menuItems["Present"].click()
+        XCTAssertTrue(app.staticTexts["146 items"].exists)
     }
 }

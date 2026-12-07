@@ -1,13 +1,35 @@
 import Foundation
 
 public actor SnapshotCatalog {
-    private let commandRunner: any SMBCommandRunning
+    typealias NativeQuery = @Sendable (LiveSMBMount) async throws -> [SnapshotDescriptor]
 
-    public init(commandRunner: any SMBCommandRunning = POSIXCommandRunner()) {
+    private let commandRunner: any SMBCommandRunning
+    private let nativeQuery: NativeQuery?
+
+    public init() {
+        commandRunner = POSIXCommandRunner()
+        nativeQuery = NativeSMBSnapshotQuery.snapshots
+    }
+
+    public init(commandRunner: any SMBCommandRunning) {
         self.commandRunner = commandRunner
+        nativeQuery = nil
+    }
+
+    init(commandRunner: any SMBCommandRunning, nativeQuery: @escaping NativeQuery) {
+        self.commandRunner = commandRunner
+        self.nativeQuery = nativeQuery
     }
 
     public func snapshots(for mount: LiveSMBMount) async throws -> [SnapshotDescriptor] {
+        try Task.checkCancellation()
+        if let nativeQuery {
+            do {
+                return try await nativeQuery(mount)
+            } catch NativeSMBSnapshotQueryError.unavailable where mount.source.subpathComponents.isEmpty {
+                // smbutil uses the right scope only for a share-root mount.
+            }
+        }
         let result: SMBCommandResult
         do {
             result = try await commandRunner.run(
