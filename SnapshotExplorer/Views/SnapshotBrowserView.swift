@@ -4,10 +4,6 @@ import SwiftUI
 struct SnapshotBrowserView: View {
     @ObservedObject var model: AppModel
     let onRequestExit: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var deckTravel: CGFloat = 0
 
     var body: some View {
         GeometryReader { geometry in
@@ -17,22 +13,12 @@ struct SnapshotBrowserView: View {
                 TimeMachineBackdrop()
                     .ignoresSafeArea()
 
-                snapshotTunnel(layout: layout, travel: reduceMotion ? 0 : deckTravel)
-
-                // Keep the native table and its hit targets fixed while the
-                // decorative windows behind it animate through history.
-                finderWindow
-                    .frame(width: layout.windowWidth, height: layout.windowHeight)
-                    .position(x: layout.windowCenterX, y: layout.windowCenterY)
-                    .zIndex(20)
+                SnapshotHistoryNavigation(model: model, current: SnapshotFinderPage(model),
+                                          layout: layout, onRequestExit: onRequestExit)
+                    .id(model.selectedShareID)
 
                 VersionArrowControls(model: model)
                     .position(x: layout.arrowCenterX, y: layout.windowCenterY)
-                    .zIndex(30)
-
-                SnapshotTimelineView(model: model)
-                    .frame(width: layout.timelineWidth, height: layout.timelineHeight)
-                    .position(x: layout.timelineCenterX, y: layout.timelineCenterY)
                     .zIndex(30)
 
                 TimeMachineSceneHeader(model: model)
@@ -50,91 +36,80 @@ struct SnapshotBrowserView: View {
             .contentShape(Rectangle())
         }
         .background(Color.black)
-        .onChange(of: model.selectedSnapshotID) { _, targetID in
-            updateDeckTravel(to: targetID)
-        }
-        .onChange(of: model.displayedSnapshot?.id) { _, _ in
-            deckTravel = 0
-        }
-        .onChange(of: model.isChangingVersion) { _, isChanging in
-            if !isChanging { deckTravel = 0 }
-        }
+    }
+}
+
+// Value storage lets an outgoing native table keep its own rows, selection and
+// scroll position while the model opens a different version. Arrays share storage.
+struct SnapshotFinderPage {
+    let version: SnapshotDescriptor?
+    let location: BrowserLocation
+    let requestedLocation: BrowserLocation
+    let visibleItems: [BrowserItem]
+    let selectedItemIDs: Set<BrowserItem.ID>
+    let sortOrder: [KeyPathComparator<BrowserItem>]
+    let searchText: String
+    let showsHiddenFiles: Bool
+    let contentState: AppModel.ContentState
+    let catalogState: AppModel.CatalogState
+    let missingLocationMessage: String?
+    let directoryCountDescription: String
+    let isLoadingDirectory: Bool
+    let isUpdatingVisibleItems: Bool
+    let isLoadingSelection: Bool
+    let shareName: String
+    let versionTitle: String
+    let canGoBack: Bool
+    let canGoForward: Bool
+    let recoveryIsBusy: Bool
+
+    @MainActor init(_ model: AppModel, loadingSelection: Bool = false) {
+        isLoadingSelection = loadingSelection
+        version = loadingSelection ? model.selectedSnapshot : model.displayedSnapshot
+        location = loadingSelection ? model.timeTravelLocation : model.location
+        requestedLocation = model.timeTravelLocation
+        visibleItems = loadingSelection ? [] : model.visibleItems
+        selectedItemIDs = loadingSelection ? [] : model.selectedItemIDs
+        sortOrder = model.sortOrder
+        searchText = model.searchText
+        showsHiddenFiles = model.showsHiddenFiles
+        contentState = loadingSelection ? .loading : model.contentState
+        catalogState = model.catalogState
+        missingLocationMessage = loadingSelection ? nil : model.missingLocationMessage
+        directoryCountDescription = loadingSelection ? "" : model.directoryCountDescription
+        isLoadingDirectory = !loadingSelection && model.isLoadingDirectory
+        isUpdatingVisibleItems = !loadingSelection && model.isUpdatingVisibleItems
+        shareName = model.currentShare?.name ?? "Share"
+        versionTitle = loadingSelection ? model.requestedVersionTitle : model.versionTitle
+        canGoBack = !loadingSelection && model.canGoBack
+        canGoForward = !loadingSelection && model.canGoForward
+        recoveryIsBusy = model.recoveryActivity.isBusy
     }
 
-    @ViewBuilder
-    private func snapshotTunnel(layout: TimeMachineStageLayout, travel: CGFloat) -> some View {
-        ForEach(Array((1...layout.visibleDepth).reversed()), id: \.self) { depth in
-            let effectiveDepth = max(0.22, CGFloat(depth) - travel * 0.72)
-            let scale = layout.scale(at: effectiveDepth)
-            HistoricalFinderWindow(
-                snapshot: proxySnapshot(atDepth: depth),
-                depth: depth
-            )
-            .frame(width: layout.windowWidth, height: layout.windowHeight)
-            .scaleEffect(scale)
-            .position(
-                x: layout.projectedCenterX(scale: scale),
-                y: layout.projectedCenterY(scale: scale)
-            )
-            .opacity(layout.opacity(at: effectiveDepth, reduceTransparency: reduceTransparency))
-            .animation(stageAnimation, value: travel)
-            .zIndex(Double(10 - depth))
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
+    func showsSameFolderAndFilter(as page: Self) -> Bool {
+        requestedLocation == page.requestedLocation && searchText == page.searchText
+            && showsHiddenFiles == page.showsHiddenFiles && sortOrder == page.sortOrder
     }
+}
 
-    private var stageAnimation: Animation {
-        reduceMotion
-            ? .easeOut(duration: 0.16)
-            : .spring(response: 0.54, dampingFraction: 1, blendDuration: 0.08)
-    }
+struct SnapshotFinderWindow: View {
+    let model: AppModel
+    let page: SnapshotFinderPage
+    let isLive: Bool
+    @Binding var selection: Set<BrowserItem.ID>
+    @Binding var sortOrder: [KeyPathComparator<BrowserItem>]
+    @Binding var search: String
+    let onRequestExit: () -> Void
+    @Environment(\.colorSchemeContrast) private var contrast
 
-    private func updateDeckTravel(to targetID: String?) {
-        guard model.isChangingVersion else {
-            deckTravel = 0
-            return
-        }
-        let currentIndex = timelineIndex(for: model.displayedSnapshot?.id)
-        let targetIndex = timelineIndex(for: targetID)
-        let delta = targetIndex - currentIndex
-        guard delta != 0 else {
-            deckTravel = 0
-            return
-        }
-        let magnitude = min(CGFloat(abs(delta)), 4)
-        let distance = 1 + (magnitude - 1) * 0.12
-        deckTravel = (delta > 0 ? 1 : -1) * distance
-    }
-
-    private func timelineIndex(for snapshotID: String?) -> Int {
-        guard let snapshotID,
-              let index = model.snapshots.firstIndex(where: { $0.id == snapshotID }) else { return 0 }
-        return index + 1
-    }
-
-    private func proxySnapshot(atDepth depth: Int) -> SnapshotDescriptor? {
-        let firstOlderIndex: Int
-        if let displayedSnapshot = model.displayedSnapshot,
-           let selectedIndex = model.snapshots.firstIndex(of: displayedSnapshot) {
-            firstOlderIndex = selectedIndex + 1
-        } else {
-            firstOlderIndex = 0
-        }
-
-        let index = firstOlderIndex + depth - 1
-        guard model.snapshots.indices.contains(index) else { return nil }
-        return model.snapshots[index]
-    }
-
-    private var finderWindow: some View {
+    var body: some View {
         VStack(spacing: 0) {
-            FinderToolbar(model: model, onRequestExit: onRequestExit)
+            FinderToolbar(model: model, page: page, search: $search, onRequestExit: onRequestExit)
             Divider()
 
             GeometryReader { geometry in
                 HStack(spacing: 0) {
-                    FinderSidebar(model: model)
+                    FinderSidebar(model: model, page: page)
                         .frame(width: geometry.size.width < 760 ? 126 : 154)
                     Divider()
                     browserContent
@@ -150,13 +125,12 @@ struct SnapshotBrowserView: View {
                     lineWidth: contrast == .increased ? 2 : 1
                 )
         }
-        .shadow(color: .black.opacity(0.5), radius: 30, y: 16)
     }
 
     @ViewBuilder
     private var browserContent: some View {
         VStack(spacing: 0) {
-            if case .failed(let issue) = model.catalogState {
+            if case .failed(let issue) = page.catalogState {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
                         Label(issue.title, systemImage: "exclamationmark.triangle")
@@ -179,27 +153,7 @@ struct SnapshotBrowserView: View {
                 .background(Color.orange.opacity(0.11))
             }
 
-            if model.isChangingVersion {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Opening \(model.requestedVersionTitle)…")
-                            .fontWeight(.medium)
-                        Text("Currently showing \(model.versionTitle).")
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    Button("Cancel Opening") { model.cancelVersionChange() }
-                        .accessibilityIdentifier("versions.cancel-opening")
-                }
-                .font(.callout)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color.accentColor.opacity(0.08))
-            }
-
-            if let message = model.missingLocationMessage {
+            if let message = page.missingLocationMessage {
                 Label(message, systemImage: "clock.badge.exclamationmark")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -209,11 +163,11 @@ struct SnapshotBrowserView: View {
                     .background(Color.accentColor.opacity(0.08))
             }
 
-            switch model.contentState {
+            switch page.contentState {
             case .noShare:
                 EmptyView()
             case .loading:
-                ProgressView("Reading folder…")
+                ProgressView(page.isLoadingSelection ? "Loading files…" : "Reading folder…")
                     .controlSize(.small)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .failed(let issue):
@@ -225,43 +179,43 @@ struct SnapshotBrowserView: View {
                     Button("Try Again") { model.refreshFolder() }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .ready where model.visibleItems.isEmpty && (model.isLoadingDirectory || model.isUpdatingVisibleItems):
-                ProgressView(model.searchText.isEmpty ? "Reading folder…" : "Finding matching items…")
+            case .ready where page.visibleItems.isEmpty && (page.isLoadingDirectory || page.isUpdatingVisibleItems):
+                ProgressView(page.searchText.isEmpty ? "Reading folder…" : "Finding matching items…")
                     .controlSize(.small)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .ready where model.visibleItems.isEmpty && !model.searchText.isEmpty:
+            case .ready where page.visibleItems.isEmpty && !page.searchText.isEmpty:
                 ContentUnavailableView {
                     Label("No Matching Items", systemImage: "magnifyingglass")
                 } description: {
-                    Text("No names or file kinds match “\(model.searchText)” in this folder.")
+                    Text("No names or file kinds match “\(page.searchText)” in this folder.")
                 } actions: {
-                    Button("Clear Search") { model.searchText = "" }
+                    Button("Clear Search") { search = "" }
                 }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            case .ready where model.visibleItems.isEmpty:
+            case .ready where page.visibleItems.isEmpty:
                 ContentUnavailableView {
                     Label("This Folder Is Empty", systemImage: "folder")
                 } description: {
-                    Text(model.showsHiddenFiles ? "There are no items in this folder." : "There are no visible items in this folder.")
+                    Text(page.showsHiddenFiles ? "There are no items in this folder." : "There are no visible items in this folder.")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .ready:
                 fileTable
             }
 
-            if model.contentState == .ready {
+            if page.contentState == .ready {
                 Divider()
                 HStack(spacing: 8) {
-                    if model.isLoadingDirectory || model.isUpdatingVisibleItems {
+                    if page.isLoadingDirectory || page.isUpdatingVisibleItems {
                         ProgressView()
                             .controlSize(.mini)
                             .accessibilityLabel("Updating file list")
                     }
-                    Text(model.directoryCountDescription)
-                    if model.isLoadingDirectory { Text("· Loading…") }
+                    Text(page.directoryCountDescription)
+                    if page.isLoadingDirectory { Text("· Loading…") }
                     Spacer(minLength: 0)
-                    if !model.selectedItemIDs.isEmpty {
-                        Text("\(model.selectedItemIDs.count.formatted()) selected")
+                    if !page.selectedItemIDs.isEmpty {
+                        Text("\(page.selectedItemIDs.count.formatted()) selected")
                     }
                 }
                 .font(.caption)
@@ -269,6 +223,7 @@ struct SnapshotBrowserView: View {
                 .monospacedDigit()
                 .padding(.horizontal, 12)
                 .frame(height: 28)
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("browser.status")
             }
         }
@@ -276,7 +231,7 @@ struct SnapshotBrowserView: View {
     }
 
     private var fileTable: some View {
-        Table(model.visibleItems, selection: $model.selectedItemIDs, sortOrder: $model.sortOrder) {
+        Table(page.visibleItems, selection: $selection, sortOrder: $sortOrder) {
             TableColumn("Name", value: \.name) { item in
                 HStack(spacing: 8) {
                     Image(systemName: item.iconSymbolName)
@@ -323,23 +278,22 @@ struct SnapshotBrowserView: View {
             .width(min: 60, ideal: 80, max: 110)
         }
         .contextMenu(forSelectionType: BrowserItem.ID.self) { ids in
-            if let item = model.items.first(where: { ids.contains($0.id) }) {
+            if isLive, let item = page.visibleItems.first(where: { ids.contains($0.id) }) {
                 itemContextMenu(item)
             }
         } primaryAction: { ids in
-            if ids.count == 1, let item = model.items.first(where: { ids.contains($0.id) }) {
+            if isLive, ids.count == 1, let item = page.visibleItems.first(where: { ids.contains($0.id) }) {
                 model.open(item)
             }
         }
         .tableStyle(.inset(alternatesRowBackgrounds: true))
-        .id(model.location)
-        .id(model.displayedSnapshot?.id)
-        .accessibilityLabel("Files in \(model.location.displayName)")
+        .id(page.location)
+        .accessibilityLabel("Files in \(page.location.displayName)")
     }
 
     @ViewBuilder
     private func itemContextMenu(_ item: BrowserItem) -> some View {
-        let contextItems = model.selectedItemIDs.contains(item.id) ? model.selectedItems : [item]
+        let contextItems = page.selectedItemIDs.contains(item.id) ? model.selectedItems : [item]
         if item.isDirectory && !item.isSymbolicLink {
             Button("Open") { model.open(item) }
         }
@@ -358,93 +312,38 @@ struct SnapshotBrowserView: View {
     }
 }
 
-private struct TimeMachineStageLayout {
-    let size: CGSize
-
-    var timelineWidth: CGFloat { size.width < 1_020 ? 72 : 104 }
-    var timelineHeight: CGFloat { max(430, size.height - 58) }
-    var timelineCenterX: CGFloat { size.width - timelineWidth / 2 - 6 }
-    var timelineCenterY: CGFloat { size.height / 2 + 7 }
-
-    var windowWidth: CGFloat {
-        // Native full-screen windows can report the display's full backing
-        // width. An absolute 920-point ceiling made the browser look tiny on
-        // Retina screens, so keep its size proportional to the stage.
-        max(680, min(size.width * 0.72, size.width - timelineWidth - 148))
-    }
-
-    var windowHeight: CGFloat {
-        max(420, min(size.height * 0.72, size.height - 170))
-    }
-
-    var windowCenterX: CGFloat {
-        size.width / 2
-    }
-
-    var windowCenterY: CGFloat { size.height / 2 }
-    var windowTop: CGFloat { windowCenterY - windowHeight / 2 }
-    var vanishingX: CGFloat { windowCenterX }
-    var vanishingY: CGFloat { windowTop - 165 }
-    var arrowCenterX: CGFloat { windowCenterX + windowWidth / 2 + 29 }
-    var actionCenterY: CGFloat { min(size.height - 27, windowTop + windowHeight + 37) }
-    // Only the five visible shells exist in the SwiftUI tree. The catalog can
-    // contain hundreds of dates without creating hundreds of Finder views.
-    var visibleDepth: Int { size.height < 640 ? 4 : 5 }
-
-    func scale(at depth: CGFloat) -> CGFloat {
-        pow(0.92, depth)
-    }
-
-    func projectedCenterX(scale: CGFloat) -> CGFloat {
-        vanishingX + (windowCenterX - vanishingX) * scale
-    }
-
-    func projectedCenterY(scale: CGFloat) -> CGFloat {
-        vanishingY + (windowCenterY - vanishingY) * scale
-    }
-
-    func opacity(at depth: CGFloat, reduceTransparency: Bool) -> Double {
-        if reduceTransparency { return max(0.34, 0.9 - Double(depth) * 0.07) }
-        return max(0.18, 0.92 - Double(depth) * 0.085)
-    }
-}
-
 private struct FinderToolbar: View {
-    @ObservedObject var model: AppModel
+    let model: AppModel
+    let page: SnapshotFinderPage
+    @Binding var search: String
     let onRequestExit: () -> Void
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         HStack(spacing: 10) {
             Button("Close History", systemImage: "xmark.circle") { onRequestExit() }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
-                .disabled(model.recoveryActivity.isBusy)
+                .disabled(page.recoveryIsBusy)
                 .help("Return to shares")
                 .accessibilityIdentifier("browser.close-history")
                 .padding(.trailing, 3)
 
             HStack(spacing: 2) {
                 Button("Back", systemImage: "chevron.left") { model.goBack() }
-                    .disabled(!model.canGoBack)
+                    .disabled(!page.canGoBack)
                 Button("Forward", systemImage: "chevron.right") { model.goForward() }
-                    .disabled(!model.canGoForward)
+                    .disabled(!page.canGoForward)
             }
             .labelStyle(.iconOnly)
             .buttonStyle(.borderless)
 
-            BreadcrumbsView(model: model)
+            BreadcrumbsView(shareName: page.shareName, location: page.location, navigate: model.navigateToBreadcrumb)
+                .disabled(page.isLoadingSelection)
                 .frame(maxWidth: 340, alignment: .leading)
 
             Spacer(minLength: 8)
 
-            if model.isChangingVersion {
-                ProgressView()
-                    .controlSize(.small)
-                    .accessibilityLabel("Opening previous version")
-            }
-
-            if model.isHistorical {
+            if page.version != nil && !page.isLoadingSelection {
                 Image(systemName: "lock.fill")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -455,17 +354,18 @@ private struct FinderToolbar: View {
             Button("Reload", systemImage: "arrow.clockwise") { model.refreshFolder() }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
+                .disabled(page.isLoadingSelection)
 
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Search this folder", text: $model.searchText)
+                TextField("Search this folder", text: $search)
                     .textFieldStyle(.plain)
                     .accessibilityLabel("Search this folder")
                     .accessibilityIdentifier("browser.search")
-                if !model.searchText.isEmpty {
+                if !page.searchText.isEmpty {
                     Button("Clear Search", systemImage: "xmark.circle.fill") {
-                        model.searchText = ""
+                        search = ""
                     }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.plain)
@@ -479,37 +379,13 @@ private struct FinderToolbar: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 54)
-        .background(
-            reduceTransparency
-                ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor))
-                : AnyShapeStyle(.regularMaterial)
-        )
-    }
-}
-
-private struct TrafficLights: View {
-    private let colors: [Color] = [
-        Color(red: 1, green: 0.37, blue: 0.34),
-        Color(red: 1, green: 0.74, blue: 0.18),
-        Color(red: 0.18, green: 0.78, blue: 0.35)
-    ]
-
-    var body: some View {
-        HStack(spacing: 7) {
-            ForEach(Array(colors.enumerated()), id: \.offset) { _, color in
-                Circle()
-                    .fill(color)
-                    .frame(width: 11, height: 11)
-                    .overlay(Circle().strokeBorder(.black.opacity(0.12)))
-            }
-        }
-        .accessibilityHidden(true)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }
 
 private struct FinderSidebar: View {
-    @ObservedObject var model: AppModel
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let model: AppModel
+    let page: SnapshotFinderPage
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -524,33 +400,30 @@ private struct FinderSidebar: View {
                 model.navigate(to: .root)
             } label: {
                 sidebarRow(
-                    model.currentShare?.name ?? "Share",
+                    page.shareName,
                     icon: "externaldrive.fill",
-                    selected: model.location == .root
+                    selected: page.location == .root
                 )
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Open share root")
             .accessibilityIdentifier("browser.share-root")
+            .disabled(page.isLoadingSelection)
 
             Spacer()
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(model.isHistorical ? "VIEWING" : "NOW")
+                Text(page.isLoadingSelection ? "OPENING" : (page.version != nil ? "VIEWING" : "NOW"))
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.tertiary)
-                Text(model.versionTitle)
+                Text(page.versionTitle)
                     .font(.caption.weight(.medium))
                     .monospacedDigit()
                     .lineLimit(2)
             }
             .padding(12)
         }
-        .background(
-            reduceTransparency
-                ? AnyShapeStyle(Color(nsColor: .underPageBackgroundColor))
-                : AnyShapeStyle(.thinMaterial)
-        )
+        .background(Color(nsColor: .underPageBackgroundColor))
         .accessibilityElement(children: .contain)
     }
 
@@ -567,84 +440,6 @@ private struct FinderSidebar: View {
             )
             .padding(.horizontal, 6)
             .contentShape(Rectangle())
-    }
-}
-
-private struct HistoricalFinderWindow: View {
-    let snapshot: SnapshotDescriptor?
-    let depth: Int
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                TrafficLights()
-                Image(systemName: "chevron.left")
-                Image(systemName: "chevron.right")
-                Spacer()
-                Image(systemName: "folder.fill")
-                    .foregroundStyle(Color.accentColor)
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .monospacedDigit()
-                Spacer()
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 52)
-            .background(Color(nsColor: .windowBackgroundColor))
-
-            Divider()
-
-            HStack(spacing: 0) {
-                proxySidebar
-                .frame(width: 150)
-                .background(Color(nsColor: .underPageBackgroundColor))
-
-                Divider()
-                proxyFileSurface
-            }
-        }
-        .background(Color(nsColor: .windowBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(.white.opacity(0.26))
-        }
-        .shadow(color: .black.opacity(0.34), radius: CGFloat(10 + depth), y: CGFloat(6 + depth))
-    }
-
-    private var proxySidebar: some View {
-        Canvas { context, size in
-            let lengths: [CGFloat] = [0.46, 0.72, 0.58, 0.66]
-            for (index, length) in lengths.enumerated() {
-                let y = CGFloat(21 + index * 27)
-                let rect = CGRect(x: 15, y: y, width: (size.width - 30) * length, height: 8)
-                context.fill(Path(roundedRect: rect, cornerRadius: 4), with: .color(.secondary.opacity(index == 0 ? 0.34 : 0.2)))
-            }
-        }
-        .accessibilityHidden(true)
-    }
-
-    private var proxyFileSurface: some View {
-        Canvas { context, size in
-            let header = CGRect(x: 0, y: 0, width: size.width, height: 26)
-            context.fill(Path(header), with: .color(.secondary.opacity(0.07)))
-            for index in 1...9 {
-                let y = CGFloat(index) * 30
-                var line = Path()
-                line.move(to: CGPoint(x: 0, y: y))
-                line.addLine(to: CGPoint(x: size.width, y: y))
-                context.stroke(line, with: .color(.secondary.opacity(0.09)), lineWidth: 1)
-            }
-        }
-        .background(Color(nsColor: .textBackgroundColor))
-        .accessibilityHidden(true)
-    }
-
-    private var title: String {
-        guard let snapshot else { return "Earlier Version" }
-        return snapshot.date.formatted(date: .abbreviated, time: .shortened)
     }
 }
 
@@ -675,6 +470,8 @@ private struct VersionArrowControls: View {
 
 private struct TimeArrowButtonStyle: ButtonStyle {
     let isOpaque: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -690,7 +487,8 @@ private struct TimeArrowButtonStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(.white.opacity(configuration.isPressed ? 0.5 : 0.25))
             }
-            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1)
+            .opacity(isEnabled ? 1 : 0.4)
     }
 }
 
@@ -792,15 +590,18 @@ private struct StageActionBar: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Button(model.recoveryActivity.isBusy ? "Stop" : "Cancel") {
-                if model.recoveryActivity.isBusy {
-                    model.cancelRecovery()
-                } else {
-                    onRequestExit()
+            if model.isChangingVersion && !model.recoveryActivity.isBusy {
+                Button("Cancel Opening", action: model.cancelVersionChange)
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("versions.cancel-opening")
+            } else {
+                Button(model.recoveryActivity.isBusy ? "Stop" : "Cancel") {
+                    if model.recoveryActivity.isBusy { model.cancelRecovery() }
+                    else { onRequestExit() }
                 }
+                .keyboardShortcut(.cancelAction)
+                .accessibilityIdentifier("stage.cancel")
             }
-            .keyboardShortcut(.cancelAction)
-            .accessibilityIdentifier("stage.cancel")
 
             status
                 .frame(maxWidth: 300)
@@ -823,15 +624,10 @@ private struct StageActionBar: View {
         switch model.recoveryActivity {
         case .idle:
             if model.isChangingVersion {
-                HStack(spacing: 7) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(.white)
-                    Text("Opening \(model.requestedVersionTitle)…")
-                        .lineLimit(1)
-                }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.86))
+                Text(model.requestedVersionTitle)
+                    .lineLimit(1)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.86))
             } else if let summary = model.recoverySummary {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill")

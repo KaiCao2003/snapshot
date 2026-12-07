@@ -41,10 +41,10 @@ struct SnapshotExplorerCommands: Commands {
                 }
             }
             .keyboardShortcut(.return, modifiers: [])
-            .disabled(model.selectedItems.count != 1)
+            .disabled(model.isChangingVersion || model.selectedItems.count != 1)
             Button("Show in Finder") { model.showInFinder() }
                 .keyboardShortcut("r", modifiers: [.command, .option])
-                .disabled(model.selectedItemIDs.isEmpty)
+                .disabled(model.isChangingVersion || model.selectedItemIDs.isEmpty)
             Divider()
             Button("Copy To…") { model.beginCopyTo() }
                 .keyboardShortcut("c", modifiers: [.command, .option])

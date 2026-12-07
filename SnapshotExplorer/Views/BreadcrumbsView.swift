@@ -1,31 +1,33 @@
 import SwiftUI
 
 struct BreadcrumbsView: View {
-    @ObservedObject var model: AppModel
+    let shareName: String
+    let location: BrowserLocation
+    let navigate: (Int?) -> Void
 
     var body: some View {
         HStack(spacing: 2) {
             Button {
-                model.navigateToBreadcrumb(nil)
+                navigate(nil)
             } label: {
-                Label(model.currentShare?.name ?? "Share", systemImage: "externaldrive.fill")
+                Label(shareName, systemImage: "externaldrive.fill")
                     .labelStyle(.titleAndIcon)
                     .lineLimit(1)
             }
             .buttonStyle(.plain)
-            .disabled(model.location == .root)
+            .disabled(location == .root)
 
-            ForEach(Array(model.location.components.enumerated()), id: \.offset) { index, component in
+            ForEach(Array(location.components.enumerated()), id: \.offset) { index, component in
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.tertiary)
                     .accessibilityHidden(true)
                 Button(component) {
-                    model.navigateToBreadcrumb(index)
+                    navigate(index)
                 }
                 .buttonStyle(.plain)
                 .lineLimit(1)
-                .disabled(index == model.location.components.count - 1)
+                .disabled(index == location.components.count - 1)
             }
         }
         .font(.callout)

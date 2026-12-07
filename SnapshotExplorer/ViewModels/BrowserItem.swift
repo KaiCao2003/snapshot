@@ -251,7 +251,7 @@ actor BrowserDirectoryPageCursor {
     private let resourceKeys: Set<URLResourceKey>
     private let pageSize: Int
     private var enumerator: FileManager.DirectoryEnumerator?
-    private var reachedEnd = false
+    private(set) var reachedEnd = false
     private let failure = BrowserEnumerationFailure()
 
     init(

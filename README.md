@@ -6,7 +6,9 @@ The app does not require OneFS administrator access, collect SMB passwords, crea
 
 Snapshot Explorer queries previous versions for the full share-relative folder using the existing SMB session. This avoids Apple's `smbutil snapshot` submount behavior, which can return unrelated share-wide dates. Listing dates requires no new mount; opening a version mounts only the exact selected folder, read-only.
 
-Use **Versions** to choose a date and time, or the right-side arrows: **up means older**, **down means newer**, matching the timeline. The next older version mounts in the background while you browse. Folder navigation and search remain available during a switch, and **Cancel Opening** keeps the currently displayed version. Snapshot discovery failures appear above the file list with a retry action.
+Snapshot Explorer opens full screen. **Control–Command–F** toggles full screen while keeping your place. Drag the timeline to preview dates and release to open one, click an exposed window, or choose a date from **Versions**. The right-side arrows move **up for older** and **down for newer**.
+
+The next older version mounts in the background while you browse. Selecting a date moves its window to the front immediately. Its files load in place while you can keep stepping in either direction. **Cancel Opening** returns to the last loaded version. Snapshot discovery failures appear above the file list with a retry action.
 
 ## Requirements
 
