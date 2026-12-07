@@ -22,6 +22,33 @@ enum SMBSystemInspection {
         return Self.mountStat(from: information)
     }
 
+    static func shareStatus(at mountPoint: URL, using runner: any SMBCommandRunning) async throws -> SMBCommandResult {
+        try Task.checkCancellation()
+        // The first directory read can wait for macOS Network Volumes consent.
+        // Attribute that read to the app before starting the short-lived helper's deadline.
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let directory = Darwin.opendir(mountPoint.path) else {
+                    continuation.resume(throwing: SMBSystemInspectionError.directoryAccess(errno))
+                    return
+                }
+                errno = 0
+                let entry = Darwin.readdir(directory)
+                let readError = entry == nil ? errno : 0
+                Darwin.closedir(directory)
+                if readError != 0 {
+                    continuation.resume(throwing: SMBSystemInspectionError.directoryAccess(readError))
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+        try Task.checkCancellation()
+        return try await runner.run(
+            .smbutil, arguments: ["statshares", "-m", mountPoint.path, "-f", "JSON"], timeout: 20
+        )
+    }
+
     static func mountedFileSystems() throws -> [SMBMountStat] {
         var capacity = getfsstat(nil, 0, MNT_NOWAIT)
         guard capacity >= 0 else {
@@ -106,6 +133,7 @@ enum SMBSystemInspectionError: Error, LocalizedError {
     case invalidFileURL
     case statFailed(URL, Int32)
     case mountTableFailed(Int32)
+    case directoryAccess(Int32)
     case mountTableChanged
 
     var errorDescription: String? {
@@ -115,6 +143,10 @@ enum SMBSystemInspectionError: Error, LocalizedError {
             "Could not inspect \(url.path): \(String(cString: strerror(code)))"
         case let .mountTableFailed(code):
             "Could not inspect mounted volumes: \(String(cString: strerror(code)))"
+        case .directoryAccess(EPERM):
+            "macOS blocked directory access. Check Network Volumes for Snapshot Explorer in System Settings > Privacy & Security > Files & Folders."
+        case let .directoryAccess(code):
+            "Could not read the SMB directory: \(String(cString: strerror(code)))"
         case .mountTableChanged: "The mounted volume list changed too quickly to inspect safely."
         }
     }
